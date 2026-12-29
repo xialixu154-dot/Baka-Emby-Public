@@ -1,0 +1,77 @@
+{
+  "format": "anx-rule/2",
+  "id": "2kdm",
+  "name": "MuteFun动漫 (2kdm)",
+  "baseUrl": "https://www.mutedm.com",
+  "iconUrl": "https://image1.ljcdn.com/materials/cmsapi/1a5b58f50c23e5475dc6a8bb827035e2.png",
+  "description": "MuteFun动漫网站-无声乐趣，提供日漫、美漫、特摄、日剧等高清在线观看。",
+  "search": [
+    {
+      "op": "fetch",
+      "url": "/search?q={keyword}"
+    },
+    {
+      "op": "searchList",
+      "selectors": [".search-results-section a.video-card"],
+      "titleSelector": ".video-card-title",
+      "imageSelector": "img.poster-image"
+    }
+  ],
+  "detail": [
+    {
+      "op": "follow"
+    },
+    {
+      "op": "episodes",
+      "listSelectors": [
+        ".episode-list"
+      ],
+      "tabSelectors": [
+        ".episode-source-name"
+      ]
+    }
+  ],
+  "play": [
+    {
+      "op": "follow"
+    },
+    {
+      "op": "regex",
+      "pattern": "window\\.MXPRO_DPLAYER_CONFIG\\s*=\\s*\\{([^}]+)\\}"
+    },
+    {
+      "op": "setVar",
+      "name": "config",
+      "value": "{url:raw}"
+    },
+    {
+      "op": "regex",
+      "pattern": "\\bplayerFrom\\s*:\\s*\"([^\"]+)\""
+    },
+    {
+      "op": "setVar",
+      "name": "playerFrom",
+      "value": "{url:raw}"
+    },
+    {
+      "op": "template",
+      "value": "{config:raw}"
+    },
+    {
+      "op": "regex",
+      "pattern": "\\bsource\\s*:\\s*(\"(?:\\\\.|[^\"\\\\])*\")"
+    },
+    {
+      "op": "json",
+      "path": ""
+    },
+    {
+      "op": "fetch",
+      "url": "/api/playback/resolve?player_from={playerFrom}&url={url}"
+    },
+    {
+      "op": "json",
+      "path": "data.url"
+    }
+  ]
+}

@@ -1,0 +1,102 @@
+{
+  "format": "anx-rule/2",
+  "id": "xifanacg",
+  "name": "Xifanacg Next",
+  "baseUrl": "https://next.xifanacg.com",
+  "iconUrl": "https://next.xifanacg.com/favicon.ico",
+  "description": "稀饭动漫 Next 视频源，源网址 https://next.xifanacg.com/",
+  "headers": {
+    "Referer": "https://next.xifanacg.com/"
+  },
+  "search": [
+    {
+      "op": "fetch",
+      "url": "https://api.xifanacg.com/rest/v1/rpc/search_animes",
+      "method": "POST",
+      "contentType": "application/json",
+      "headers": {
+        "Accept": "application/json",
+        "apikey": "PUBLIC_BUILD_PLACEHOLDER",
+        "Authorization": "Bearer PUBLIC_BUILD_PLACEHOLDER",
+        "Origin": "https://next.xifanacg.com"
+      },
+      "body": {
+        "search_term": "{keyword:raw}"
+      }
+    },
+    {
+      "op": "jsonSeries",
+      "idKey": "id",
+      "nameKey": "title",
+      "imageKey": "cover_url",
+      "descKey": "description",
+      "detailUrlTemplate": "/anime/{id}"
+    }
+  ],
+  "detail": [
+    {
+      "op": "follow"
+    },
+    {
+      "op": "episodes",
+      "roadsXPath": "//section",
+      "itemsXPath": ".//a[contains(@href, \"/play/\")]"
+    }
+  ],
+  "play": [
+    {
+      "op": "regex",
+      "pattern": "/play/(\\d+)",
+      "group": 1
+    },
+    {
+      "op": "setVar",
+      "name": "xifanEpisodeId",
+      "value": "{url:raw}"
+    },
+    {
+      "op": "fetch",
+      "url": "{episodeId:raw}"
+    },
+    {
+      "op": "regex",
+      "pattern": "\\\\?\"initialSourceId\\\\?\"\\s*:\\s*(\\d+)"
+    },
+    {
+      "op": "setVar",
+      "name": "sourceId",
+      "value": "{url:raw}"
+    },
+    {
+      "op": "replace",
+      "regex": true,
+      "pattern": "^\\d+$",
+      "replacement": "https://api.xifanacg.com/functions/v1/issue-web-playback"
+    },
+    {
+      "op": "fetch",
+      "method": "POST",
+      "contentType": "application/json",
+      "headers": {
+        "Accept": "application/json",
+        "apikey": "PUBLIC_BUILD_PLACEHOLDER",
+        "Authorization": "Bearer PUBLIC_BUILD_PLACEHOLDER",
+        "Origin": "https://next.xifanacg.com"
+      },
+      "body": "{\"action\":\"fallback\",\"episode_id\":{xifanEpisodeId:raw},\"source_id\":{sourceId:raw}}"
+    },
+    {
+      "op": "json",
+      "path": "url"
+    },
+    {
+      "op": "videoUrl"
+    },
+    {
+      "op": "setMediaHeaders",
+      "remove": [
+        "Referer"
+      ]
+    }
+  ]
+}

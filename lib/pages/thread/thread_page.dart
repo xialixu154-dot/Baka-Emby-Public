@@ -1,0 +1,617 @@
+import 'dart:async';
+
+import 'package:baka/api/anibaka_api.dart';
+import 'package:baka/api/post.dart';
+import 'package:baka/playback/domain/playback_request.dart';
+import 'package:baka/app/app_runtime.dart';
+import 'package:get/get.dart' hide ContextExtensionss;
+import 'package:baka/app_state.dart';
+import 'package:baka/instance.dart';
+import 'package:baka/playback/domain/watch_party.dart';
+import 'package:baka/app/navigation.dart';
+import 'package:baka/pages/login/qr_scanner_page.dart';
+import 'package:baka/pages/thread/thread_controller.dart';
+import 'package:baka/utils/toast_utils.dart';
+import 'package:baka/widgets/comment/comment_widget.dart';
+import 'package:baka/widgets/common/refresh.dart';
+import 'package:baka/widgets/common/retained_tab.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+class ThreadPage extends StatefulWidget {
+  const ThreadPage({super.key});
+
+  @override
+  State<ThreadPage> createState() => _ThreadPageState();
+}
+
+class _ThreadPageState extends State<ThreadPage>
+    with SingleTickerProviderStateMixin {
+  final _tabs = [
+    (name: '#茶馆', feed: ThreadController(6)),
+    (name: '#baka', feed: ThreadController(8)),
+    (name: '#一起看', feed: null),
+    (name: '#求番报错', feed: ThreadController(7)),
+    (name: '#反馈', feed: ThreadController(9)),
+    (name: '#里世界', feed: ThreadController(10)),
+  ];
+  late final _channels = TabController(
+    length: _tabs.length,
+    vsync: this,
+    animationDuration: Duration.zero,
+  );
+  final _watchRooms = ValueNotifier(
+    const AsyncSnapshot<List<WatchPartyInvite>>.nothing(),
+  );
+  final _joiningRoomCode = ValueNotifier('');
+  Completer<void>? _watchRoomsAbort;
+  int _visibleChannel = -1;
+
+  @override
+  void initState() {
+    super.initState();
+    _channels.animation!.addListener(_loadChannel);
+    _loadChannel();
+  }
+
+  @override
+  void dispose() {
+    _channels.dispose();
+    for (final tab in _tabs) {
+      tab.feed?.dispose();
+    }
+    _watchRoomsAbort?.complete();
+    _watchRooms.dispose();
+    _joiningRoomCode.dispose();
+    super.dispose();
+  }
+
+  void _loadChannel() {
+    // Match PageView.onPageChanged while the gesture is still in progress.
+    final index = _channels.animation!.value.round();
+    if (_visibleChannel == index) return;
+    _visibleChannel = index;
+    final tab = _tabs[index].feed;
+    if (tab == null) {
+      _refreshWatchRooms();
+    } else if (tab.comments.isEmpty) {
+      tab.load();
+    }
+  }
+
+  Future<void> _sendComment() async {
+    HapticFeedback.mediumImpact();
+    final tab = _tabs[_channels.index].feed;
+    if (tab == null) {
+      showSnackBar('一起看房间页不支持发帖');
+      return;
+    }
+    await CommentInputWidget.show(context, (text) => _reply(tab, text, 0, ''));
+  }
+
+  Future<bool> _reply(
+    ThreadController tab,
+    String text,
+    int rid,
+    String runame,
+  ) async {
+    if (!mounted) return false;
+    final sent = await sendComment(tab.pid, text, rid: rid, runame: runame);
+    if (sent && mounted) unawaited(tab.load(refresh: true));
+    return sent;
+  }
+
+  Future<void> _refreshWatchRooms() async {
+    if (_watchRoomsAbort != null) {
+      return;
+    }
+    final abort = _watchRoomsAbort = Completer<void>();
+    _watchRooms.value = _watchRooms.value.inState(ConnectionState.waiting);
+    try {
+      final rooms = await AniBakaApi.listWatchRooms(abortTrigger: abort.future);
+      if (mounted) {
+        _watchRooms.value = AsyncSnapshot.withData(ConnectionState.done, rooms);
+      }
+    } catch (error, stackTrace) {
+      if (mounted) {
+        _watchRooms.value = AsyncSnapshot.withError(
+          ConnectionState.done,
+          error,
+          stackTrace,
+        );
+      }
+    } finally {
+      _watchRoomsAbort = null;
+    }
+  }
+
+  Future<void> _openPost(int id) async {
+    try {
+      final data = await getPostDetail(id);
+      if (mounted) {
+        NavigationService.toPlayback(
+          context,
+          PlaybackRequest.fromMap(data),
+          autoMatch: false,
+        );
+      }
+    } catch (e) {
+      showSnackBar('跳转失败: $e');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+
+    final body = Column(
+      children: [
+        _header(theme, isDark),
+        Expanded(
+          child: SelectionArea(
+            child: TabBarView(
+              controller: _channels,
+              children: [
+                for (final channel in _tabs)
+                  if (channel.feed case final tab?)
+                    ListenableBuilder(
+                      listenable: tab,
+                      builder: (_, _) => RetainedTab(
+                        keepAlive: tab.comments.isNotEmpty,
+                        child: _page(tab, theme),
+                      ),
+                    )
+                  else
+                    ValueListenableBuilder(
+                      valueListenable: _watchRooms,
+                      builder: (_, snapshot, _) =>
+                          _watchPartyPage(theme, snapshot),
+                    ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+
+    return Scaffold(
+      backgroundColor: theme.scaffoldBackgroundColor,
+      body: Instances.isDesktopPlatform
+          ? body
+          : Stack(
+              children: [
+                body,
+                Positioned(
+                  right: 24,
+                  // The shell's navigation bar is the bottom inset here.
+                  bottom: MediaQuery.paddingOf(context).bottom + 22,
+                  child: _PostButton(onTap: _sendComment),
+                ),
+              ],
+            ),
+    );
+  }
+
+  Widget _page(ThreadController tab, ThemeData theme) {
+    return RefreshIndicator(
+      onRefresh: () => tab.load(refresh: true),
+      color: theme.colorScheme.primary,
+      backgroundColor: theme.colorScheme.surface,
+      displacement: 24,
+      strokeWidth: 2.5,
+      child: NotificationListener<ScrollNotification>(
+        onNotification: (event) {
+          if (tab.canLoadMore &&
+              approachesListEnd(event) &&
+              tab == _tabs[_channels.index].feed) {
+            tab.load();
+          }
+          return false;
+        },
+        child: CustomScrollView(
+          key: PageStorageKey(tab.pid),
+          primary: false,
+          physics: const AlwaysScrollableScrollPhysics(
+            parent: BouncingScrollPhysics(),
+          ),
+          slivers: [
+            if (tab.error == null || tab.comments.isNotEmpty)
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(14, 4, 14, 0),
+                sliver: CommentList(
+                  comments: tab.hasMore && tab.comments.isEmpty
+                      ? null
+                      : tab.comments,
+                  onReply: (text, rid, name) => _reply(tab, text, rid, name),
+                  onOpenPost: _openPost,
+                ),
+              ),
+            if (tab.error != null)
+              SliverToBoxAdapter(
+                child: TextButton(
+                  onPressed: tab.load,
+                  child: const Text('加载评论失败，点击重试'),
+                ),
+              ),
+            if (tab.isLoadingMore || (!tab.hasMore && tab.comments.isNotEmpty))
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 24),
+                  child: Center(
+                    child: Text(
+                      tab.isLoadingMore ? '正在加载更多...' : '到底了',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                  ),
+                ),
+              ),
+            const SliverToBoxAdapter(child: SizedBox(height: 80)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _watchPartyPage(
+    ThemeData theme,
+    AsyncSnapshot<List<WatchPartyInvite>> snapshot,
+  ) {
+    final rooms = snapshot.data ?? const [];
+    return RefreshIndicator(
+      onRefresh: _refreshWatchRooms,
+      color: theme.colorScheme.primary,
+      backgroundColor: theme.colorScheme.surface,
+      displacement: 24,
+      strokeWidth: 2.5,
+      child: CustomScrollView(
+        key: const PageStorageKey('watchRooms'),
+        physics: const AlwaysScrollableScrollPhysics(
+          parent: BouncingScrollPhysics(),
+        ),
+        slivers: [
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(18, 18, 18, 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '正在一起看',
+                          style: theme.textTheme.titleLarge?.copyWith(
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                      ),
+                      FilledButton.tonalIcon(
+                        onPressed: () => NavigationService.push<void>(
+                          context,
+                          const QrScannerPage(),
+                        ),
+                        icon: const Icon(Icons.qr_code_scanner_rounded),
+                        label: const Text('扫一扫'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 5),
+                  Text(
+                    'AniBaka 房间可自动匹配剧集；Syncplay 房间会显示对方的媒体名称，需要手动打开对应视频。',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (snapshot.connectionState == ConnectionState.waiting &&
+              rooms.isEmpty)
+            const SliverFillRemaining(
+              hasScrollBody: false,
+              child: Center(child: CircularProgressIndicator()),
+            )
+          else if (rooms.isEmpty)
+            SliverFillRemaining(
+              hasScrollBody: false,
+              child: _watchPartyEmptyState(theme, snapshot.error),
+            )
+          else
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(14, 6, 14, 90),
+              sliver: ValueListenableBuilder(
+                valueListenable: _joiningRoomCode,
+                builder: (_, code, _) => SliverList.separated(
+                  itemCount: rooms.length,
+                  separatorBuilder: (_, _) => const SizedBox(height: 12),
+                  itemBuilder: (_, index) =>
+                      _watchPartyCard(rooms[index], theme, code),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _watchPartyEmptyState(ThemeData theme, Object? error) {
+    final hasError = error != null;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(28, 12, 28, 100),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              hasError ? Icons.cloud_off_outlined : Icons.groups_outlined,
+              size: 42,
+              color: theme.colorScheme.primary.withValues(alpha: 0.75),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              hasError ? error.toString() : '暂时没有正在进行的房间',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.bodyMedium,
+            ),
+            if (hasError) ...[
+              const SizedBox(height: 8),
+              TextButton(
+                onPressed: _refreshWatchRooms,
+                child: const Text('重试'),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _watchPartyCard(
+    WatchPartyInvite room,
+    ThemeData theme,
+    String joiningCode,
+  ) {
+    final roomTitle = room.title.trim();
+    final hasTitle = roomTitle.isNotEmpty;
+    final title = hasTitle ? roomTitle : 'Syncplay 房间';
+    final media = hasTitle
+        ? 'EP${room.episodeIndex + 1}'
+        : '房间 ${room.syncplayRoom}';
+    final joining = joiningCode == room.inviteCode;
+
+    return Material(
+      color: theme.colorScheme.surfaceContainerHigh.withValues(alpha: 0.62),
+      borderRadius: BorderRadius.circular(18),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: joiningCode.isEmpty ? () => _joinWatchParty(room) : null,
+        child: Padding(
+          padding: const EdgeInsets.all(15),
+          child: Row(
+            children: [
+              Container(
+                width: 58,
+                height: 58,
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    colors: [
+                      theme.colorScheme.primary,
+                      theme.colorScheme.tertiary,
+                    ],
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                  ),
+                  borderRadius: BorderRadius.circular(16),
+                ),
+                child: const Icon(
+                  Icons.play_circle_fill_rounded,
+                  color: Colors.white,
+                  size: 32,
+                ),
+              ),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                    const SizedBox(height: 5),
+                    Text(
+                      '$media · ${room.memberCount} 人在线',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 10),
+              if (joining)
+                const SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              else
+                Icon(
+                  Icons.arrow_forward_ios_rounded,
+                  size: 16,
+                  color: theme.colorScheme.primary,
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _joinWatchParty(WatchPartyInvite room) async {
+    if (_joiningRoomCode.value.isNotEmpty) return;
+    _joiningRoomCode.value = room.inviteCode;
+    try {
+      await Get.find<AppRuntime>().links.joinInviteLink(room.inviteCode);
+    } finally {
+      if (mounted) _joiningRoomCode.value = '';
+    }
+  }
+
+  Widget _header(ThemeData theme, bool isDark) {
+    final top = MediaQuery.paddingOf(context).top;
+    final borderColor = isDark
+        ? Colors.white.withValues(alpha: 0.04)
+        : Colors.black.withValues(alpha: 0.05);
+    final chipBg = isDark
+        ? Colors.white.withValues(alpha: 0.05)
+        : Colors.black.withValues(alpha: 0.035);
+
+    return Container(
+      padding: EdgeInsets.only(top: top),
+      decoration: BoxDecoration(
+        color: theme.scaffoldBackgroundColor,
+        border: Border(bottom: BorderSide(color: borderColor)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 6, 10, 10),
+        child: Row(
+          children: [
+            Expanded(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: chipBg,
+                  borderRadius: BorderRadius.circular(24),
+                ),
+                child: TabBar(
+                  controller: _channels,
+                  isScrollable: true,
+                  tabAlignment: TabAlignment.start,
+                  dividerHeight: 0,
+                  padding: const EdgeInsets.all(3),
+                  labelPadding: const EdgeInsets.symmetric(horizontal: 14),
+                  indicatorSize: TabBarIndicatorSize.tab,
+                  indicator: BoxDecoration(
+                    color: theme.colorScheme.primary,
+                    borderRadius: BorderRadius.circular(24),
+                  ),
+                  labelColor: theme.colorScheme.onPrimary,
+                  unselectedLabelColor: theme.colorScheme.onSurfaceVariant,
+                  onTap: (_) => HapticFeedback.lightImpact(),
+                  tabs: [
+                    for (final tab in _tabs) Tab(text: tab.name, height: 34),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            ListenableBuilder(
+              listenable: _channels,
+              builder: (_, _) =>
+                  _refreshBtn(theme, isDark, chipBg, _channels.index),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _refreshBtn(ThemeData theme, bool isDark, Color chipBg, int index) {
+    final iconColor = isDark
+        ? Colors.white60
+        : theme.textTheme.bodyMedium?.color?.withValues(alpha: 0.5);
+
+    final tab = _tabs[index].feed;
+    return ListenableBuilder(
+      listenable: tab ?? _watchRooms,
+      builder: (_, _) {
+        final refreshing =
+            tab?.isRefreshing ??
+            (_watchRooms.value.connectionState == ConnectionState.waiting);
+        return GestureDetector(
+          onTap: refreshing
+              ? null
+              : () {
+                  HapticFeedback.mediumImpact();
+                  if (tab == null) {
+                    _refreshWatchRooms();
+                  } else {
+                    tab.load(refresh: true);
+                  }
+                },
+          child: Container(
+            width: 36,
+            height: 36,
+            decoration: BoxDecoration(color: chipBg, shape: BoxShape.circle),
+            child: refreshing
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : Icon(Icons.refresh_rounded, size: 19, color: iconColor),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// Floats above the shell's navigation bar and slides away with it.
+class _PostButton extends StatelessWidget {
+  const _PostButton({required this.onTap});
+
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    const radius = BorderRadius.all(Radius.circular(28));
+    final appState = Get.find<AppState>();
+    final primary = Theme.of(context).colorScheme.primary;
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final button = Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: radius,
+        child: Container(
+          width: 56,
+          height: 56,
+          decoration: BoxDecoration(
+            color: primary,
+            borderRadius: radius,
+            boxShadow: reduceMotion
+                ? null
+                : [
+                    BoxShadow(
+                      color: primary.withValues(alpha: 0.22),
+                      blurRadius: 12,
+                      offset: const Offset(0, 4),
+                    ),
+                  ],
+          ),
+          child: const Icon(Icons.edit_rounded, color: Colors.white, size: 24),
+        ),
+      ),
+    );
+    return Obx(() {
+      final visible = appState.isBottomNavVisible.value;
+      return AnimatedSlide(
+        duration: reduceMotion
+            ? Duration.zero
+            : const Duration(milliseconds: 300),
+        curve: Curves.easeOutCubic,
+        offset: visible ? Offset.zero : const Offset(0, 3),
+        child: ExcludeSemantics(excluding: !visible, child: button),
+      );
+    });
+  }
+}

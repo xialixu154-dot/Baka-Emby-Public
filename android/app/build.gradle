@@ -1,0 +1,134 @@
+
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'dev.flutter.flutter-gradle-plugin'
+}
+
+def localProperties = new Properties()
+def localPropertiesFile = rootProject.file('local.properties')
+if (localPropertiesFile.exists()) {
+    localPropertiesFile.withReader('UTF-8') { reader ->
+        localProperties.load(reader)
+    }
+}
+
+def keystoreProperties = new Properties()
+def keystorePropertiesFile = rootProject.file('key.properties')
+if (keystorePropertiesFile.exists()) {
+    keystorePropertiesFile.withReader('UTF-8') { reader ->
+        keystoreProperties.load(reader)
+    }
+}
+def releaseSigningConfigured = [
+    'keyAlias',
+    'keyPassword',
+    'storeFile',
+    'storePassword',
+].every { key -> keystoreProperties[key]?.trim() }
+
+def flutterVersionCode = localProperties.getProperty('flutter.versionCode')
+if (flutterVersionCode == null) {
+    flutterVersionCode = '6'
+}
+
+def flutterVersionName = localProperties.getProperty('flutter.versionName')
+if (flutterVersionName == null) {
+    flutterVersionName = '0.1.5'
+}
+
+android {
+    namespace "ani.baka"
+    compileSdkVersion 36
+    // path_provider_android now uses JNI, which requires NDK 28.
+    ndkVersion "28.2.13676358"
+    buildToolsVersion "34.0.0"
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+
+    kotlinOptions {
+        jvmTarget = '1.8'
+    }
+
+    sourceSets {
+        main.java.srcDirs += 'src/main/kotlin'
+        def anvil = System.getenv("BAKA_ANVIL_DIR")
+        if (anvil) {
+            main.jniLibs.srcDir new File(anvil, "jniLibs")
+            main.assets.srcDir new File(anvil, "assets")
+        }
+    }
+
+    signingConfigs {
+        if (releaseSigningConfigured) {
+            release {
+                keyAlias keystoreProperties['keyAlias']
+                keyPassword keystoreProperties['keyPassword']
+                storeFile file(keystoreProperties['storeFile'])
+                storePassword keystoreProperties['storePassword']
+            }
+        }
+    }
+
+    defaultConfig {
+        applicationId "ani.baka.emby"
+        minSdkVersion flutter.minSdkVersion
+        targetSdkVersion 36
+        versionCode flutterVersionCode.toInteger()
+        versionName flutterVersionName
+        multiDexEnabled true
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (releaseSigningConfigured) {
+                signingConfig signingConfigs.release
+            }
+        }
+        debug {
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging true
+            excludes += ['lib/x86/**', 'lib/x86_64/**']
+        }
+    }
+}
+
+// The installed Baka Emby must remain upgradeable. Never fall back to a debug key.
+def requireReleaseKey = tasks.register('requireBakaReleaseKey') {
+    doLast {
+        if (!releaseSigningConfigured || !file(keystoreProperties['storeFile']).isFile()) {
+            throw new GradleException('Baka Emby release blocked: restore the original signing key and android/key.properties locally.')
+        }
+    }
+}
+tasks.matching { it.name in ['preReleaseBuild', 'packageRelease', 'bundleRelease'] }.configureEach {
+    dependsOn(requireReleaseKey)
+}
+
+// Flutter's --split-per-abi offsets each ABI's versionCode (abiIndex * 1000 + base).
+// These APKs ship outside Play Store splits, so every ABI reports the same versionCode.
+android.applicationVariants.configureEach { variant ->
+    variant.outputs.each { output ->
+        output.versionCodeOverride = variant.versionCode
+    }
+}
+
+flutter {
+    source '../..'
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.7.0'
+}

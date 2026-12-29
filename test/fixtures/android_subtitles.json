@@ -1,0 +1,15 @@
+{
+  "sub-ass": "yes",
+  "sub-ass-override": "no",
+  "secondary-sub-visibility": "no",
+  "sub-visibility": "yes",
+  "sub-font": "Noto Sans CJK SC",
+  "sub-font-size": "24.0",
+  "sub-pos": "95.0",
+  "sub-bold": "no",
+  "sub-color": "#ffffffff",
+  "sub-outline-color": "#ff000000",
+  "sub-outline-size": "2.0",
+  "sub-back-color": "#00000000",
+  "sub-border-style": "outline-and-shadow"
+}

@@ -1,0 +1,150 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:baka/core/api_transport.dart';
+import 'package:http/http.dart' as http;
+import 'package:flutter/material.dart';
+import 'package:fluttertoast/fluttertoast.dart';
+
+final GlobalKey<ScaffoldMessengerState> scaffoldMessengerKey =
+    GlobalKey<ScaffoldMessengerState>();
+
+void showSnackBar(
+  String text, {
+  ToastGravity gravity = ToastGravity.BOTTOM,
+  bool isError = false,
+  SnackBarAction? action,
+  Duration? duration,
+}) {
+  if (action != null ||
+      Platform.isWindows ||
+      Platform.isMacOS ||
+      Platform.isLinux) {
+    scaffoldMessengerKey.currentState?.showSnackBar(
+      SnackBar(
+        content: Text(text),
+        duration: duration ?? Duration(seconds: action == null ? 2 : 4),
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: isError ? const Color(0xFFD32F2F) : null,
+        action: action,
+      ),
+    );
+  } else {
+    Fluttertoast.showToast(
+      msg: text,
+      gravity: gravity,
+      toastLength: duration != null && duration.inSeconds > 2
+          ? Toast.LENGTH_LONG
+          : Toast.LENGTH_SHORT,
+      backgroundColor: isError ? const Color(0xFFD32F2F) : null,
+    );
+  }
+}
+
+/// Coalesces background failures without hiding errors from request callers.
+class NetworkNotices {
+  NetworkNotices({
+    required this.onNetworkError,
+    required this.onImageFailures,
+    DateTime Function()? now,
+  }) : _now = now ?? DateTime.now;
+
+  static const networkCooldown = Duration(minutes: 1);
+  static const imageCooldown = Duration(minutes: 10);
+  static const imageWindow = Duration(minutes: 1);
+  static const minImageFailures = 8;
+  static const minImageFailureRatio = 0.7;
+
+  final void Function() onNetworkError;
+  final void Function() onImageFailures;
+  final DateTime Function() _now;
+  final _images = <String, ({DateTime at, bool? succeeded})>{};
+  int _failedImages = 0;
+  DateTime? _lastNetworkNotice, _lastImageNotice;
+  bool _imageCheckQueued = false;
+  bool _disposed = false;
+
+  static bool isNetworkError(Object error) =>
+      error is SocketException ||
+      error is TimeoutException ||
+      error is HandshakeException ||
+      (error is http.ClientException &&
+          error is! http.RequestAbortedException) ||
+      (error is ApiException &&
+          (error.statusCode == 408 ||
+              error.statusCode == 429 ||
+              (error.statusCode != null && error.statusCode! >= 500)));
+
+  void reportNetworkError(Object error) {
+    if (_disposed || !isNetworkError(error)) return;
+    final now = _now();
+    if (_coolingDown(_lastNetworkNotice, networkCooldown, now)) return;
+    _lastNetworkNotice = now;
+    onNetworkError();
+  }
+
+  void reportImageStarted(String url) => _recordImage(url, null);
+
+  void reportImageResult(String url, {required bool succeeded}) =>
+      _recordImage(url, succeeded);
+
+  void _recordImage(String url, bool? succeeded) {
+    if (_disposed) return;
+    final uri = Uri.tryParse(url);
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty) {
+      return;
+    }
+    final now = _now();
+    _pruneImages(now);
+    // Rebuilds, retries and different widgets showing one URL count only once.
+    final key = uri.removeFragment().toString();
+    if (succeeded == null && _images.containsKey(key)) return;
+    // Reinsert the URL at the end so expiry only visits the oldest entries.
+    if (_images.remove(key)?.succeeded == false) _failedImages--;
+    _images[key] = (at: now, succeeded: succeeded);
+    if (succeeded == false) _failedImages++;
+    if (succeeded == false &&
+        !_imageCheckQueued &&
+        !_coolingDown(_lastImageNotice, imageCooldown, now) &&
+        _hasWidespreadImageFailures) {
+      // Include every start and result reported in this turn.
+      _imageCheckQueued = true;
+      scheduleMicrotask(_checkImageFailures);
+    }
+  }
+
+  void _pruneImages(DateTime now) {
+    final cutoff = now.subtract(imageWindow);
+    while (_images.isNotEmpty) {
+      final key = _images.keys.first;
+      if (_images[key]!.at.isAfter(cutoff)) break;
+      if (_images.remove(key)!.succeeded == false) _failedImages--;
+    }
+  }
+
+  bool get _hasWidespreadImageFailures =>
+      _failedImages >= minImageFailures &&
+      _failedImages >= _images.length * minImageFailureRatio;
+
+  void _checkImageFailures() {
+    _imageCheckQueued = false;
+    if (_disposed) return;
+    final now = _now();
+    _pruneImages(now);
+    if (!_hasWidespreadImageFailures) return;
+    _lastImageNotice = now;
+    // The more useful image hint also covers subsequent generic failures.
+    _lastNetworkNotice = now;
+    onImageFailures();
+  }
+
+  bool _coolingDown(DateTime? last, Duration cooldown, DateTime now) =>
+      last != null && now.difference(last) < cooldown;
+
+  void dispose() {
+    _disposed = true;
+    _images.clear();
+  }
+}

@@ -1,0 +1,1033 @@
+import 'dart:async';
+
+import 'package:baka/app/navigation.dart';
+import 'package:baka/theme.dart';
+import 'package:baka/widgets/anime/post_card.dart';
+import 'package:baka/widgets/common/platform_tooltip.dart';
+import 'package:baka/widgets/home/swiper_banner.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderSliver;
+
+const double windowsPosterRadius = 10;
+
+const double _headerInlineWidth = 640;
+
+double windowsTileTextHeight(BuildContext context) {
+  final scaler = MediaQuery.textScalerOf(context);
+  return (10 + scaler.scale(13.5) * 1.3 + 2 + scaler.scale(11.5) * 1.3)
+          .ceilToDouble() +
+      2;
+}
+
+Duration _motion(BuildContext context, int milliseconds) =>
+    MediaQuery.disableAnimationsOf(context)
+    ? Duration.zero
+    : Duration(milliseconds: milliseconds);
+
+class WindowsHeroBanner extends StatefulWidget {
+  final List<Map> items;
+
+  const WindowsHeroBanner({required this.items, super.key});
+
+  @override
+  State<WindowsHeroBanner> createState() => _WindowsHeroBannerState();
+}
+
+class _WindowsHeroBannerState extends State<WindowsHeroBanner> {
+  Timer? _autoplay;
+  int _index = 0;
+  final _hovered = ValueNotifier(false);
+  bool _hidden = BannerVisibility.isHidden;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _syncAutoplay();
+  }
+
+  @override
+  void didUpdateWidget(covariant WindowsHeroBanner oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final count = widget.items.length;
+    if (oldWidget.items.length == count) return;
+    _index = count == 0 ? 0 : _index.clamp(0, count - 1);
+    _syncAutoplay();
+  }
+
+  @override
+  void dispose() {
+    _autoplay?.cancel();
+    _hovered.dispose();
+    super.dispose();
+  }
+
+  void _syncAutoplay() {
+    if (!TickerMode.valuesOf(context).enabled ||
+        MediaQuery.disableAnimationsOf(context) ||
+        _hidden ||
+        _hovered.value ||
+        widget.items.length < 2) {
+      _autoplay?.cancel();
+      _autoplay = null;
+      return;
+    }
+    _autoplay ??= Timer.periodic(const Duration(seconds: 7), (_) {
+      final scroll = Scrollable.maybeOf(context, axis: Axis.vertical);
+      if (scroll?.position.isScrollingNotifier.value ?? false) return;
+      final sliver = context.findAncestorRenderObjectOfType<RenderSliver>();
+      if (sliver?.geometry?.visible == false) return;
+      setState(() => _index = (_index + 1) % widget.items.length);
+    });
+  }
+
+  void _goTo(int index) {
+    final count = widget.items.length;
+    if (count == 0) return;
+    setState(() => _index = index % count);
+    _autoplay?.cancel();
+    _autoplay = null;
+    _syncAutoplay();
+  }
+
+  void _setHovered(bool hovered) {
+    if (_hovered.value == hovered) return;
+    _hovered.value = hovered;
+    _syncAutoplay();
+  }
+
+  Future<void> _toggleHidden() async {
+    final confirmed = await BannerVisibility.confirmToggle(
+      context,
+      hidden: _hidden,
+    );
+    if (!confirmed || !mounted) return;
+    setState(() => _hidden = !_hidden);
+    _hovered.value = false;
+    BannerVisibility.setHidden(_hidden);
+    _syncAutoplay();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_hidden) return _buildHiddenBar(context);
+    if (widget.items.isEmpty) return const SizedBox.shrink();
+
+    final item = widget.items[_index];
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final height = (constraints.maxWidth / 2.75).clamp(240.0, 440.0);
+        final pixels =
+            constraints.maxWidth * MediaQuery.devicePixelRatioOf(context);
+        final imageWidth = pixels <= 960
+            ? 960
+            : pixels <= 1440
+            ? 1440
+            : 1920;
+        return MouseRegion(
+          onEnter: (_) => _setHovered(true),
+          onExit: (_) => _setHovered(false),
+          child: GestureDetector(
+            onSecondaryTap: _toggleHidden,
+            onLongPress: _toggleHidden,
+            child: SizedBox(
+              height: height,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  _HeroSlide(
+                    item: item,
+                    cacheWidth: imageWidth,
+                    wide: constraints.maxWidth >= 720,
+                  ),
+                  Positioned(
+                    right: 28,
+                    bottom: 28,
+                    child: _buildControls(context),
+                  ),
+                  if (widget.items.length > 1)
+                    ValueListenableBuilder<bool>(
+                      valueListenable: _hovered,
+                      builder: (_, hovered, _) => _pageArrows(
+                        inset: 18,
+                        previous: hovered ? () => _goTo(_index - 1) : null,
+                        next: hovered ? () => _goTo(_index + 1) : null,
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildControls(BuildContext context) {
+    final count = widget.items.length;
+    if (count < 2) return const SizedBox.shrink();
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var i = 0; i < count; i++)
+          _SlideIndicator(active: i == _index, onTap: () => _goTo(i)),
+      ],
+    );
+  }
+
+  Widget _buildHiddenBar(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Container(
+      height: 52,
+      padding: const EdgeInsets.only(left: 18, right: 8),
+      decoration: BoxDecoration(
+        color: colors.onSurface.withValues(alpha: 0.04),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: colors.outlineVariant.withValues(alpha: 0.5)),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            Icons.visibility_off_outlined,
+            size: 18,
+            color: colors.onSurfaceVariant,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              '横幅已隐藏',
+              style: TextStyle(fontSize: 13, color: colors.onSurfaceVariant),
+            ),
+          ),
+          TextButton(onPressed: _toggleHidden, child: const Text('管理')),
+        ],
+      ),
+    );
+  }
+}
+
+class _HeroSlide extends StatelessWidget {
+  final Map item;
+  final int cacheWidth;
+  final bool wide;
+
+  const _HeroSlide({
+    required this.item,
+    required this.cacheWidth,
+    required this.wide,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final title = item['title']?.toString() ?? '';
+    final subtitle = item['subtitle']?.toString().trim() ?? '';
+
+    return GestureDetector(
+      onTap: () => openBannerItem(context, item),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            ClipRRect(
+              borderRadius: const BorderRadius.all(Radius.circular(16)),
+              child: ColoredBox(
+                color: const Color(0xFF15161A),
+                child: HomeBannerImage(
+                  item: item,
+                  cacheWidth: cacheWidth,
+                  alignment: const Alignment(0, -0.2),
+                ),
+              ),
+            ),
+            const DecoratedBox(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.all(Radius.circular(16)),
+                gradient: LinearGradient(
+                  begin: Alignment.bottomLeft,
+                  end: Alignment.topRight,
+                  colors: [
+                    Color(0xDF000000),
+                    Color(0x59000000),
+                    Color(0x00000000),
+                  ],
+                  stops: [0, 0.42, 0.78],
+                ),
+              ),
+            ),
+            Positioned(
+              left: 40,
+              bottom: 32,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: wide ? 520 : 360),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: wide ? 34 : 26,
+                        height: 1.2,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 0.3,
+                      ),
+                    ),
+                    if (subtitle.isNotEmpty) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: Colors.white.withValues(alpha: 0.75),
+                          fontSize: 14,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SlideIndicator extends StatelessWidget {
+  final bool active;
+  final VoidCallback onTap;
+
+  const _SlideIndicator({required this.active, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        onTap: onTap,
+        behavior: HitTestBehavior.opaque,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 10),
+          child: Container(
+            width: active ? 36 : 14,
+            height: 4,
+            decoration: BoxDecoration(
+              color: active ? Colors.white : Colors.white54,
+              borderRadius: BorderRadius.circular(2),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 分区标题、分段选择与横向货架
+// ---------------------------------------------------------------------------
+
+class WindowsSectionHeader extends StatelessWidget {
+  final String title;
+  final String? subtitle;
+  final Widget? action;
+
+  const WindowsSectionHeader({
+    required this.title,
+    this.subtitle,
+    this.action,
+    super.key,
+  });
+
+  static TextStyle titleStyle(ColorScheme colors) => TextStyle(
+    fontSize: 20,
+    fontWeight: FontWeight.w800,
+    letterSpacing: 0.3,
+    color: colors.onSurface,
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final heading = Row(
+      crossAxisAlignment: CrossAxisAlignment.baseline,
+      textBaseline: TextBaseline.alphabetic,
+      children: [
+        Flexible(
+          child: Text(
+            title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: titleStyle(colors),
+          ),
+        ),
+        if (subtitle case final subtitle? when subtitle.isNotEmpty) ...[
+          const SizedBox(width: 10),
+          Flexible(
+            child: Text(
+              subtitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12.5, color: colors.onSurfaceVariant),
+            ),
+          ),
+        ],
+      ],
+    );
+    final action = this.action;
+    if (action == null) return heading;
+
+    // 窄窗口下星期选择器与翻页按钮会挤占标题，改为放到标题下方。
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        if (constraints.maxWidth >= _headerInlineWidth) {
+          return Row(
+            children: [
+              Expanded(child: heading),
+              const SizedBox(width: 12),
+              action,
+            ],
+          );
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            heading,
+            const SizedBox(height: 12),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: action,
+            ),
+          ],
+        );
+      },
+    );
+  }
+}
+
+/// 紧凑的分段选择器，用于星期与榜单切换。
+class WindowsSegmentedTabs extends StatelessWidget {
+  final List<String> labels;
+  final int selected;
+  final ValueChanged<int> onChanged;
+
+  const WindowsSegmentedTabs({
+    required this.labels,
+    required this.selected,
+    required this.onChanged,
+    super.key,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    return Container(
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: colors.onSurface.withValues(alpha: isDark ? 0.08 : 0.05),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (var i = 0; i < labels.length; i++)
+            _Segment(
+              label: labels[i],
+              selected: i == selected,
+              onTap: () => onChanged(i),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _Segment extends StatelessWidget {
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _Segment({
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final isDark = theme.brightness == Brightness.dark;
+    return Semantics(
+      selected: selected,
+      button: true,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          onTap: onTap,
+          behavior: HitTestBehavior.opaque,
+          child: AnimatedContainer(
+            duration: _motion(context, 160),
+            curve: Curves.easeOutCubic,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            decoration: BoxDecoration(
+              color: selected
+                  ? (isDark
+                        ? Colors.white.withValues(alpha: 0.14)
+                        : Colors.white)
+                  : Colors.transparent,
+              borderRadius: BorderRadius.circular(7),
+            ),
+            child: Text(
+              label,
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.3,
+                fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                color: selected ? colors.onSurface : colors.onSurfaceVariant,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 横向货架：两侧提供翻页按钮。
+class WindowsShelf extends StatefulWidget {
+  final String title;
+  final String? subtitle;
+  final Widget? action;
+  final double height;
+  final int itemCount;
+  final IndexedWidgetBuilder itemBuilder;
+  final double spacing;
+  final double gutter;
+
+  /// 条目为空时显示在货架区域内的内容。
+  final Widget? placeholder;
+
+  const WindowsShelf({
+    required this.title,
+    required this.height,
+    required this.itemCount,
+    required this.itemBuilder,
+    required this.gutter,
+    this.subtitle,
+    this.action,
+    this.spacing = 18,
+    this.placeholder,
+    super.key,
+  });
+
+  @override
+  State<WindowsShelf> createState() => _WindowsShelfState();
+}
+
+class _WindowsShelfState extends State<WindowsShelf> {
+  final ScrollController _controller = ScrollController(
+    keepScrollOffset: false,
+  );
+  final ValueNotifier<(bool, bool)> _edges = ValueNotifier((false, false));
+  final ValueNotifier<bool> _hover = ValueNotifier(false);
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    _edges.dispose();
+    _hover.dispose();
+    super.dispose();
+  }
+
+  bool _onMetrics(ScrollMetrics metrics) {
+    if (metrics.axis != Axis.horizontal) return false;
+    _edges.value = (
+      metrics.pixels > metrics.minScrollExtent + 1,
+      metrics.pixels < metrics.maxScrollExtent - 1,
+    );
+    return false;
+  }
+
+  void _page(int direction) {
+    if (!_controller.hasClients) return;
+    final position = _controller.position;
+    final target =
+        (position.pixels + direction * position.viewportDimension * 0.8).clamp(
+          position.minScrollExtent,
+          position.maxScrollExtent,
+        );
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _controller.jumpTo(target);
+    } else {
+      _controller.animateTo(
+        target,
+        duration: const Duration(milliseconds: 420),
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final placeholder = widget.placeholder;
+    Widget content = widget.itemCount == 0 && placeholder != null
+        ? Padding(
+            padding: EdgeInsets.symmetric(horizontal: widget.gutter),
+            child: placeholder,
+          )
+        : NotificationListener<ScrollMetricsNotification>(
+            onNotification: (n) => _onMetrics(n.metrics),
+            child: NotificationListener<ScrollNotification>(
+              onNotification: (n) => _onMetrics(n.metrics),
+              child: ListView.separated(
+                controller: _controller,
+                scrollDirection: Axis.horizontal,
+                padding: EdgeInsets.symmetric(horizontal: widget.gutter),
+                itemCount: widget.itemCount,
+                addAutomaticKeepAlives: false,
+                separatorBuilder: (_, _) => SizedBox(width: widget.spacing),
+                itemBuilder: widget.itemBuilder,
+              ),
+            ),
+          );
+    if (widget.itemCount > 0) {
+      content = MouseRegion(
+        onEnter: (_) => _hover.value = true,
+        onExit: (_) => _hover.value = false,
+        child: Stack(
+          children: [
+            Positioned.fill(child: content),
+            Positioned.fill(
+              child: ListenableBuilder(
+                listenable: Listenable.merge([_hover, _edges]),
+                builder: (_, _) {
+                  final (before, after) = _edges.value;
+                  return _pageArrows(
+                    inset: (widget.gutter - 20).clamp(6.0, 64.0),
+                    previous: _hover.value && before ? () => _page(-1) : null,
+                    next: _hover.value && after ? () => _page(1) : null,
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: EdgeInsets.symmetric(horizontal: widget.gutter),
+          child: WindowsSectionHeader(
+            title: widget.title,
+            subtitle: widget.subtitle,
+            action: widget.action,
+          ),
+        ),
+        const SizedBox(height: 16),
+        SizedBox(height: widget.height, child: content),
+      ],
+    );
+  }
+}
+
+Widget _pageArrows({
+  required double inset,
+  required VoidCallback? previous,
+  required VoidCallback? next,
+}) {
+  Widget arrow(
+    Alignment alignment,
+    IconData icon,
+    String label,
+    VoidCallback? onPressed,
+  ) {
+    return Align(
+      alignment: alignment,
+      child: IgnorePointer(
+        ignoring: onPressed == null,
+        child: AnimatedOpacity(
+          opacity: onPressed == null ? 0 : 1,
+          duration: const Duration(milliseconds: 150),
+          child: PlatformTooltip(
+            message: label,
+            child: SizedBox.square(
+              dimension: 40,
+              child: IconButton.filled(
+                onPressed: onPressed,
+                style: IconButton.styleFrom(
+                  backgroundColor: Colors.black54,
+                  foregroundColor: Colors.white,
+                ),
+                icon: Icon(icon, size: 22),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  return Padding(
+    padding: EdgeInsets.symmetric(horizontal: inset),
+    child: Stack(
+      children: [
+        arrow(
+          Alignment.centerLeft,
+          Icons.chevron_left_rounded,
+          '上一页',
+          previous,
+        ),
+        arrow(Alignment.centerRight, Icons.chevron_right_rounded, '下一页', next),
+      ],
+    ),
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 海报条目
+// ---------------------------------------------------------------------------
+
+/// 悬停时放大封面并提亮标题的海报卡片，标题与副标题位于封面下方。
+class WindowsPosterTile extends StatefulWidget {
+  final Map data;
+  final Object heroTag;
+  final int? posIndex;
+  final int? rank;
+  final double posterWidth;
+
+  const WindowsPosterTile({
+    required this.data,
+    required this.heroTag,
+    this.posIndex,
+    this.rank,
+    this.posterWidth = 132,
+    super.key,
+  });
+
+  @override
+  State<WindowsPosterTile> createState() => _WindowsPosterTileState();
+}
+
+class _WindowsPosterTileState extends State<WindowsPosterTile> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final data = widget.data;
+    final rank = widget.rank;
+    final meta = resolvePostCardMeta(data);
+    final subtitle = data['subtitle']?.toString().trim() ?? '';
+    Widget poster = _PosterFrame(
+      data: data,
+      heroTag: widget.heroTag,
+      hovered: _hovered,
+      tagText: rank == null ? meta.tagText : '',
+      scoreText: meta.scoreText,
+    );
+    var captionInset = 0.0;
+    double? width;
+    if (rank == null) {
+      poster = AspectRatio(aspectRatio: 2 / 3, child: poster);
+    } else {
+      final colors = Theme.of(context).colorScheme;
+      final numeralWidth = rank >= 10 ? 116.0 : 72.0;
+      captionInset = numeralWidth - 14;
+      width = captionInset + widget.posterWidth;
+      final style = DefaultTextStyle.of(context).style.merge(
+        TextStyle(
+          fontSize: 120,
+          height: 1,
+          fontWeight: FontWeight.w900,
+          letterSpacing: rank >= 10 ? -6 : 0,
+          color: rank <= 3 ? colors.primary : null,
+          foreground: rank <= 3
+              ? null
+              : (Paint()
+                  ..style = PaintingStyle.stroke
+                  ..strokeWidth = 2.5
+                  ..color = colors.onSurface.withValues(alpha: 0.28)),
+        ),
+      );
+      poster = SizedBox(
+        height: widget.posterWidth * 1.5,
+        child: Stack(
+          children: [
+            Positioned(
+              left: 0,
+              top: 0,
+              bottom: 0,
+              width: numeralWidth,
+              child: CustomPaint(painter: _RankNumeralPainter('$rank', style)),
+            ),
+            Positioned(
+              right: 0,
+              top: 0,
+              bottom: 0,
+              width: widget.posterWidth,
+              child: poster,
+            ),
+          ],
+        ),
+      );
+    }
+    Widget caption = _TileCaption(
+      title: data['title']?.toString() ?? '未知标题',
+      subtitle: subtitle.isNotEmpty
+          ? subtitle
+          : rank == null
+          ? meta.tagText
+          : '第 $rank 名',
+      hovered: _hovered,
+    );
+    if (rank != null) {
+      caption = Padding(
+        padding: EdgeInsets.only(left: captionInset),
+        child: caption,
+      );
+    }
+    final tile = _TileGesture(
+      onHover: (value) => setState(() => _hovered = value),
+      onTap: () => NavigationService.toDetail(
+        context,
+        data,
+        posIndex: widget.posIndex,
+        heroTag: widget.heroTag,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [poster, caption],
+      ),
+    );
+    return width == null ? tile : SizedBox(width: width, child: tile);
+  }
+}
+
+/// 名次数字以字形基线对齐到封面底边，靠右绘制，放不下时等比缩小。
+/// 直接按基线定位可以避免不同字体的上下留白让数字错位或被裁切。
+class _RankNumeralPainter extends CustomPainter {
+  final String text;
+  final TextStyle style;
+
+  _RankNumeralPainter(this.text, this.style);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final painter = TextPainter(
+      text: TextSpan(text: text, style: style),
+      textDirection: TextDirection.ltr,
+      maxLines: 1,
+    )..layout();
+    final baseline = painter.computeDistanceToActualBaseline(
+      TextBaseline.alphabetic,
+    );
+    final scale = painter.width > size.width ? size.width / painter.width : 1.0;
+    canvas
+      ..save()
+      ..translate(size.width, size.height)
+      ..scale(scale);
+    painter.paint(canvas, Offset(-painter.width, -baseline));
+    canvas.restore();
+    painter.dispose();
+  }
+
+  @override
+  bool shouldRepaint(_RankNumeralPainter old) =>
+      old.text != text || old.style != style;
+}
+
+class _TileGesture extends StatelessWidget {
+  final ValueChanged<bool> onHover;
+  final VoidCallback onTap;
+  final Widget child;
+
+  const _TileGesture({
+    required this.onHover,
+    required this.onTap,
+    required this.child,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => onHover(true),
+        onExit: (_) => onHover(false),
+        child: GestureDetector(onTap: onTap, child: child),
+      ),
+    );
+  }
+}
+
+class _PosterFrame extends StatelessWidget {
+  final Map data;
+  final Object heroTag;
+  final bool hovered;
+  final String tagText;
+  final String? scoreText;
+
+  const _PosterFrame({
+    required this.data,
+    required this.heroTag,
+    required this.hovered,
+    required this.tagText,
+    required this.scoreText,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final score = scoreText;
+    return AnimatedContainer(
+      duration: _motion(context, 220),
+      curve: Curves.easeOutCubic,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(windowsPosterRadius),
+        boxShadow: hovered
+            ? const [
+                BoxShadow(
+                  color: Color(0x33000000),
+                  blurRadius: 18,
+                  offset: Offset(0, 8),
+                ),
+              ]
+            : const [],
+      ),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(windowsPosterRadius),
+            child: AnimatedScale(
+              scale: hovered && !reduceMotion ? 1.06 : 1,
+              duration: const Duration(milliseconds: 260),
+              curve: Curves.easeOutCubic,
+              child: Hero(
+                tag: heroTag,
+                child: buildCachedImage(data, double.infinity, double.infinity),
+              ),
+            ),
+          ),
+          if (tagText.isNotEmpty)
+            Positioned(
+              left: 8,
+              top: 8,
+              right: score == null ? 8 : 64,
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: _Badge(child: Text(tagText, maxLines: 1)),
+              ),
+            ),
+          if (score != null)
+            Positioned(
+              right: 8,
+              top: 8,
+              child: _Badge(
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.star_rounded,
+                      size: 12,
+                      color: Color(0xFFFFC53D),
+                    ),
+                    const SizedBox(width: 2),
+                    Text(score),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _Badge extends StatelessWidget {
+  final Widget child;
+
+  const _Badge({required this.child});
+
+  @override
+  Widget build(BuildContext context) {
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.6),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+        child: DefaultTextStyle.merge(
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 11,
+            height: 1.2,
+            fontWeight: FontWeight.w700,
+          ),
+          child: child,
+        ),
+      ),
+    );
+  }
+}
+
+class _TileCaption extends StatelessWidget {
+  final String title;
+  final String subtitle;
+  final bool hovered;
+
+  const _TileCaption({
+    required this.title,
+    required this.subtitle,
+    required this.hovered,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(top: 10, left: 2, right: 2),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          AnimatedDefaultTextStyle(
+            duration: _motion(context, 160),
+            // AnimatedDefaultTextStyle 会替换环境默认文字样式，全局字体要显式继承。
+            style: context.withAppFont(
+              TextStyle(
+                fontSize: 13.5,
+                height: 1.3,
+                fontWeight: FontWeight.w600,
+                color: hovered ? colors.primary : colors.onSurface,
+              ),
+            ),
+            child: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            subtitle,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 11.5,
+              height: 1.3,
+              color: colors.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}

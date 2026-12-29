@@ -1,0 +1,137 @@
+name: Public Android regression and unsigned verification
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    if: ${{ github.event.repository.private == false }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.9'
+          channel: stable
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14'
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+          log-accepted-android-sdk-licenses: 'false'
+      - name: Install Android build packages
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/.android/sdk}}"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          sdkmanager --sdk_root="$ANDROID_HOME" --install 'platforms;android-34' 'platforms;android-35' 'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
+          flutter precache --android
+          flutter pub get --enforce-lockfile
+          printf '%s\n' "sdk.dir=$ANDROID_HOME" "flutter.sdk=$FLUTTER_ROOT" "cmake.dir=$ANDROID_HOME/cmake/3.22.1" flutter.buildMode=release flutter.versionName=0.2.34 flutter.versionCode=46 > android/local.properties
+      - name: Read pinned official Emby SDK contract
+        uses: actions/checkout@v4
+        with:
+          repository: MediaBrowser/Emby.ApiClients
+          ref: f8499bd9d0e356b8a204a27b142765494dc6f450
+          path: .sdk-reference
+          persist-credentials: false
+          sparse-checkout: |
+            Clients/Java/src/main/java/EmbyClient/api/UserViewsServiceApi.java
+            Clients/Java/src/main/java/EmbyClient/api/UserServiceApi.java
+          sparse-checkout-cone-mode: false
+      - name: Verify SDK request contract
+        run: python3 tools/verify_emby_sdk_contract.py
+      - name: Generate loopback-only TLS test fixtures
+        run: |
+          mkdir -p test/sharing/fixtures
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=shared-test-only \
+            -keyout test/sharing/fixtures/shared_fixture_key.pem \
+            -out test/sharing/fixtures/shared_fixture_cert.pem
+      - name: Run full Flutter regression suite
+        run: flutter test --no-pub --reporter expanded
+      - name: Decode and seek local media fixtures when FFmpeg is installed
+        timeout-minutes: 3
+        run: |
+          if command -v ffmpeg >/dev/null; then
+            timeout 120 dart --packages=.dart_tool/package_config.json tools/webdav_stream_smoke.dart
+          else
+            echo 'FFmpeg not installed on this runner. Real 1080p/4K generated-media smoke is available in tools/webdav_stream_smoke.dart and was run on the development host; mandatory Flutter Range/proxy and playback tests ran above.'
+          fi
+      - name: Analyze media browsing and playback code
+        run: |
+          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib/pages/media_library
+          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib/storage
+          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib/pages/home
+          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib/core/network_service.dart
+          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib/playback
+          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib/emby
+          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib/sharing
+          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib/services/shared_media
+          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib/services/offline_share
+          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib/pages/download
+          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib/services/download
+          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib/app/app_runtime.dart
+          flutter analyze --no-pub --no-fatal-infos --no-fatal-warnings lib/pages/player
+      - name: Compile pinned Vulkan ARM64 module with verified motion-vector component
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          export ANVIL_SRC="$RUNNER_TEMP/anvil-pinned"
+          export FFMPEG_SRC="$RUNNER_TEMP/ffmpeg-pinned"
+          export BAKA_ANVIL_DIR="$RUNNER_TEMP/baka-anvil-stage"
+          git init -q "$ANVIL_SRC"
+          git -C "$ANVIL_SRC" fetch --depth=1 https://github.com/NihilDigit/mpv-android-anvil.git 1efc82739f6f7034cd63e7ee8b3ec5431df27467
+          git -C "$ANVIL_SRC" checkout --detach FETCH_HEAD
+          git init -q "$FFMPEG_SRC"
+          git -C "$FFMPEG_SRC" fetch --depth=1 https://github.com/FFmpeg/FFmpeg.git 3a0867c2bfda4a4d4309ca1a8cbdc6175e67f587
+          git -C "$FFMPEG_SRC" checkout --detach FETCH_HEAD
+          BAKA_HTP=none JOBS=2 bash tools/anvil/build-arm64.sh
+          lib="$BAKA_ANVIL_DIR/jniLibs/arm64-v8a/libbaka_anvil.so"
+          readelf -h "$lib" | grep -F AArch64
+          readelf -Ws "$lib" | grep -F Java_ani_baka_Anvil_compute
+          readelf -Ws "$lib" | grep -F Java_ani_baka_FrameEncoder_copyPlane
+          readelf -Ws "$lib" | grep -F Java_ani_baka_Anvil_lastNativeError
+          readelf -Ws "$lib" | grep -F Java_ani_baka_Anvil_lastNativeBackend
+          echo "BAKA_ANVIL_DIR=$BAKA_ANVIL_DIR" >> "$GITHUB_ENV"
+      - name: Build and verify unsigned signing input
+        run: |
+          set -euo pipefail
+          grep -Fx '        applicationId "ani.baka.emby"' android/app/build.gradle
+          export PATH="$ANDROID_HOME/cmake/3.22.1/bin:$ANDROID_HOME/build-tools/36.0.0:$PATH"
+          ( cd android
+            gradle --no-daemon --max-workers=2 --console=plain -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" \
+              -Pkotlin.compiler.execution.strategy=in-process -I ../tools/android-arm64-release.init.gradle \
+              :app:assembleRelease -x :app:requireBakaReleaseKey \
+              -Psplit-per-abi=true -Pforce-version-code-ignoring-abi=true \
+              -Ptarget-platform=android-arm64 -Ptarget=lib/main.dart \
+              -Pdart-defines="$(printf %s BAKA_ANVIL=true | base64 -w0),$(printf %s BAKA_NPU=true | base64 -w0)"
+          )
+          apk="$(find build/app/outputs/apk -type f -name '*arm64*-unsigned.apk' -print -quit)"
+          test -n "$apk"
+          mkdir -p out
+          zipalign -f -P 16 4 "$apk" out/Baka-Emby-0.2.34-46-arm64-UNSIGNED.apk
+          aapt2 dump badging out/*.apk > out/manifest.txt
+          grep -q "package: name='ani.baka.emby' versionCode='46'" out/manifest.txt
+          grep -Fx "native-code: 'arm64-v8a'" out/manifest.txt
+          grep -Fx "application-label:'巴卡'" out/manifest.txt
+          grep -q '^application-icon-' out/manifest.txt
+          unzip -Z1 out/*.apk | grep -Fx 'lib/arm64-v8a/libbaka_anvil.so'
+          unzip -Z1 out/*.apk | grep -Fx 'assets/anvil/FFmpeg-LGPL-2.1.txt'
+          if unzip -Z1 out/*.apk | grep -Ei '(^lib/arm64-v8a/libQnn|assets/anvil/v7[59]/)'; then exit 1; fi
+          unzip -tq out/*.apk
+          grep -q "versionName='0.2.34'" out/manifest.txt
+          (cd out; sha256sum *.apk > SHA256.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Baka-Emby-0.2.34-public-verification-unsigned
+          path: out/
+          if-no-files-found: error
+          retention-days: 2

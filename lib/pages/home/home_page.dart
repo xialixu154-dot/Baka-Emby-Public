@@ -1,0 +1,549 @@
+import 'package:baka/app/navigation.dart';
+import 'package:baka/app/page_routes.dart';
+import 'package:baka/core/content_filter.dart';
+import 'package:baka/models/anime_filter.dart';
+import 'package:baka/core/api_transport.dart';
+import 'package:baka/instance.dart';
+import 'package:baka/pages/home/film_home_panel.dart';
+import 'package:baka/pages/home/miniapp_page.dart';
+import 'package:baka/pages/home/home_controller.dart';
+import 'package:baka/utils/reg_utils.dart';
+import 'package:baka/widgets/anime/post_card.dart';
+import 'package:baka/widgets/common/refresh.dart';
+import 'package:baka/widgets/home/rank_section.dart';
+import 'package:baka/widgets/home/swiper_banner.dart';
+import 'package:baka/widgets/search/tag_filter_sheet.dart';
+import 'package:baka/widgets/platform/tv/tv_home_page.dart';
+import 'package:baka/widgets/platform/windows/windows_home_page.dart';
+import 'package:cached_network_image/cached_network_image.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_svg/svg.dart';
+import 'package:get/get.dart' hide ContextExtensionss;
+
+class HomePage extends StatefulWidget {
+  const HomePage({super.key});
+
+  @override
+  State<HomePage> createState() => _HomePageState();
+}
+
+class _HomePageState extends State<HomePage>
+    with SingleTickerProviderStateMixin {
+  late final _mediaTabs = TabController(length: 2, vsync: this);
+  final _filmKey = GlobalKey<FilmHomePanelState>();
+  int _mediaIndex = 0;
+  bool _visitedEmby = false;
+  final _svc = HomeController();
+
+  final GlobalKey _rankSectionKey = GlobalKey();
+  final GlobalKey _tagSectionKey = GlobalKey();
+  @override
+  void initState() {
+    super.initState();
+    _refresh(force: false);
+  }
+
+  @override
+  void dispose() {
+    _mediaTabs.dispose();
+    _svc.dispose();
+    super.dispose();
+  }
+
+  Future<void> _refresh({bool force = true}) async {
+    await Future.wait([
+      _svc.loadFeed(force: force),
+      if (!Instances.isTV) _svc.loadRank(force: force),
+      if (!Instances.isTV) _svc.loadSwipers(force: force),
+      if (Instances.isDesktopPlatform) _svc.loadSchedule(force: force),
+    ]);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (Instances.isTV) {
+      return TvHomePage(svc: _svc);
+    }
+    if (Instances.isDesktopPlatform) {
+      return WindowsHomePage(svc: _svc, onRefresh: _refresh);
+    }
+
+    return Scaffold(
+      backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+      appBar: _buildAppBar(),
+      body: IndexedStack(
+        index: _mediaIndex,
+        sizing: StackFit.expand,
+        children: [
+          TickerMode(
+            enabled: _mediaIndex == 0,
+            child: DefaultTabController(length: 2, child: _buildAnimeFeed()),
+          ),
+          if (_visitedEmby)
+            TickerMode(
+              enabled: _mediaIndex == 1,
+              child: FilmHomePanel(key: _filmKey),
+            )
+          else
+            const SizedBox(),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildAnimeFeed() => RefreshWrapper(
+    onLoadMore: _svc.loadMore,
+    onRefresh: _refresh,
+    loadMoreResetListenable: _svc.filter,
+    showInitialIndicator: false,
+    child: CustomScrollView(
+      physics: const BouncingScrollPhysics(),
+      slivers: [
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 6),
+            child: Center(child: _buildNavTabBar()),
+          ),
+        ),
+        _buildBanner(),
+        _buildRankSection(),
+        _buildTagRow(),
+        _buildFeedGrid(),
+        const SliverToBoxAdapter(child: SizedBox(height: 32)),
+      ],
+    ),
+  );
+
+  PreferredSizeWidget _buildAppBar() {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final content = Container(
+      height: 52,
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+      decoration: BoxDecoration(
+        color: isDark
+            ? const Color(0xF21B1B1F)
+            : Colors.white.withValues(alpha: 0.95),
+        borderRadius: BorderRadius.circular(100),
+        border: Border.all(
+          color: isDark
+              ? Colors.white.withValues(alpha: 0.18)
+              : Colors.black.withValues(alpha: 0.08),
+          width: 1.2,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.25 : 0.08),
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(
+            child: SizedBox(
+              width: 144,
+              child: TabBar(
+                controller: _mediaTabs,
+                dividerColor: Colors.transparent,
+                labelPadding: EdgeInsets.zero,
+                labelStyle: const TextStyle(fontWeight: FontWeight.w800),
+                splashBorderRadius: BorderRadius.circular(22),
+                onTap: (i) {
+                  HapticFeedback.selectionClick();
+                  if (i == _mediaIndex) return;
+                  setState(() {
+                    _mediaIndex = i;
+                    _visitedEmby = _visitedEmby || i == 1;
+                  });
+                },
+                tabs: const [
+                  Tab(height: 36, text: '动画'),
+                  Tab(height: 36, text: '影视'),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          _buildIconButton(
+            'assets/li-font.svg',
+            () => NavigationService.push<void>(
+              context,
+              const WebViewPage(url: 'https://www.bgm.tv', title: '里世界'),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Tooltip(
+            message: _mediaIndex == 1 ? '搜索影视片库' : '搜索动画',
+            child: _buildIconButton('assets/Search.svg', () {
+              if (_mediaIndex == 1) {
+                _filmKey.currentState?.openSearch();
+              } else {
+                NavigationService.toSearch(context);
+              }
+            }, iconSize: 22),
+          ),
+          const SizedBox(width: 12),
+          _buildUserAvatar(),
+        ],
+      ),
+    );
+
+    return AppBar(
+      backgroundColor: Colors.transparent,
+      elevation: 0,
+      toolbarHeight: 64,
+      centerTitle: true,
+      title: RepaintBoundary(child: content),
+    );
+  }
+
+  Widget _buildNavTabBar() {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+
+    return Container(
+      width: ScreenUtils(context).isTablet ? 240.0 : 160.0,
+      height: 40,
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: isDark
+            ? Colors.white.withValues(alpha: 0.14)
+            : Colors.black.withValues(alpha: 0.07),
+        borderRadius: BorderRadius.circular(100),
+      ),
+      child: TabBar(
+        tabAlignment: TabAlignment.fill,
+        padding: EdgeInsets.zero,
+        indicatorPadding: EdgeInsets.zero,
+        indicatorSize: TabBarIndicatorSize.tab,
+        labelPadding: EdgeInsets.zero,
+        isScrollable: false,
+        dividerColor: Colors.transparent,
+        labelColor: Colors.white,
+        unselectedLabelColor: isDark
+            ? Colors.white.withValues(alpha: 0.85)
+            : Colors.black.withValues(alpha: 0.75),
+        overlayColor: WidgetStateProperty.all(Colors.transparent),
+        labelStyle: const TextStyle(
+          fontSize: 14,
+          fontWeight: FontWeight.w900,
+          letterSpacing: 1.2,
+        ),
+        unselectedLabelStyle: const TextStyle(
+          fontSize: 14,
+          fontWeight: FontWeight.w700,
+          letterSpacing: 0.8,
+        ),
+        indicator: BoxDecoration(
+          gradient: LinearGradient(
+            colors: [
+              theme.colorScheme.primary,
+              theme.colorScheme.primary.withValues(alpha: 0.85),
+            ],
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+          ),
+          borderRadius: BorderRadius.circular(100),
+        ),
+        onTap: (index) {
+          HapticFeedback.lightImpact();
+          final target =
+              (index == 0 ? _rankSectionKey : _tagSectionKey).currentContext;
+          if (target != null) {
+            Scrollable.ensureVisible(
+              target,
+              duration: MediaQuery.disableAnimationsOf(context)
+                  ? Duration.zero
+                  : const Duration(milliseconds: 600),
+              curve: Curves.easeOutQuart,
+            );
+          }
+        },
+        tabs: const [
+          Tab(height: 36, child: Center(child: Text('排行'))),
+          Tab(height: 36, child: Center(child: Text('分类'))),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildIconButton(
+    String assetName,
+    VoidCallback onTap, {
+    double iconSize = 20,
+  }) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+
+    return InkWell(
+      onTap: () {
+        HapticFeedback.selectionClick();
+        onTap();
+      },
+      borderRadius: BorderRadius.circular(100),
+      child: Container(
+        padding: const EdgeInsets.all(8),
+        decoration: BoxDecoration(
+          color: isDark
+              ? Colors.white.withValues(alpha: 0.12)
+              : Colors.black.withValues(alpha: 0.07),
+          shape: BoxShape.circle,
+        ),
+        child: SvgPicture.asset(
+          assetName,
+          height: iconSize,
+          width: iconSize,
+          colorFilter: ColorFilter.mode(
+            isDark ? Colors.white : Colors.black87,
+            BlendMode.srcIn,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildUserAvatar() {
+    return Obx(() {
+      final session = apiTransport.session;
+      final avatar = session.user.value.qq;
+      final isLoggedIn = session.isLoggedIn;
+      final theme = Theme.of(context);
+
+      return InkWell(
+        onLongPress: isLoggedIn ? _confirmLogout : null,
+        onTap: () {
+          HapticFeedback.selectionClick();
+          if (!isLoggedIn) NavigationService.toLogin(context);
+        },
+        borderRadius: BorderRadius.circular(100),
+        child: Container(
+          padding: const EdgeInsets.all(2),
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            border: Border.all(
+              color: theme.colorScheme.primary.withValues(alpha: 0.5),
+              width: 1.5,
+            ),
+          ),
+          child: ClipOval(
+            child: CachedNetworkImage(
+              memCacheWidth: 80,
+              imageUrl: getAvatar(avatar: avatar),
+              width: 32,
+              height: 32,
+              fit: BoxFit.cover,
+              placeholder: (_, _) => Container(color: Colors.grey[800]),
+              errorWidget: (_, _, _) => Container(color: Colors.grey[800]),
+            ),
+          ),
+        ),
+      );
+    });
+  }
+
+  Future<void> _confirmLogout() async {
+    HapticFeedback.mediumImpact();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('退出登录'),
+        content: const Text('确定要退出当前账号吗？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('确定', style: TextStyle(color: Colors.red)),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) apiTransport.session.logout();
+  }
+
+  Widget _buildBanner() {
+    return ListenableBuilder(
+      listenable: Listenable.merge([_svc.swipers, contentFilter]),
+      builder: (context, _) {
+        final swipers = contentFilter.visibleItems(_svc.swipers.value);
+        if (swipers.isEmpty) {
+          return const SliverToBoxAdapter(child: SizedBox.shrink());
+        }
+        final isTablet = ScreenUtils(context).isTablet;
+        final horizontalPadding = isTablet
+            ? MediaQuery.sizeOf(context).width * 0.15
+            : 20.0;
+        final radius = BorderRadius.circular(isTablet ? 20 : 24);
+
+        return SliverToBoxAdapter(
+          child: Padding(
+            padding: EdgeInsets.symmetric(
+              horizontal: horizontalPadding,
+              vertical: 8,
+            ),
+            child: RepaintBoundary(
+              child: TransitionOriginClip(
+                borderRadius: radius,
+                child: AspectRatio(
+                  aspectRatio: isTablet ? 24 / 9 : 16 / 9.5,
+                  child: SwiperBanner(swiperData: swipers),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildRankSection() {
+    return SliverToBoxAdapter(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 10, 20, 4),
+        child: RepaintBoundary(
+          key: _rankSectionKey,
+          child: ListenableBuilder(
+            listenable: Listenable.merge([
+              _svc.rankIndex,
+              _svc.ranks,
+              contentFilter,
+            ]),
+            builder: (context, _) {
+              final index = _svc.rankIndex.value;
+              final items = _svc.ranks.value[index];
+              return RankSection(
+                items: items == null ? null : contentFilter.visibleItems(items),
+                selectedIndex: index,
+                onTypeChanged: _svc.selectRank,
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildTagRow() {
+    return SliverToBoxAdapter(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 10),
+        child: ValueListenableBuilder<AnimeFilter>(
+          valueListenable: _svc.filter,
+          builder: (context, selected, _) {
+            final theme = Theme.of(context);
+            return Row(
+              children: [
+                Expanded(
+                  child: SingleChildScrollView(
+                    key: _tagSectionKey,
+                    scrollDirection: Axis.horizontal,
+                    physics: const BouncingScrollPhysics(),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        for (final filter in _svc.displayFilters)
+                          Padding(
+                            padding: const EdgeInsets.only(right: 14),
+                            child: GestureDetector(
+                              onTap: () {
+                                HapticFeedback.lightImpact();
+                                _svc.selectFilter(filter);
+                              },
+                              behavior: HitTestBehavior.opaque,
+                              child: AnimatedDefaultTextStyle(
+                                duration: const Duration(milliseconds: 200),
+                                curve: Curves.easeOutCubic,
+                                style: TextStyle(
+                                  fontSize: filter == selected ? 17 : 15,
+                                  fontWeight: filter == selected
+                                      ? FontWeight.w800
+                                      : FontWeight.w600,
+                                  color: filter == selected
+                                      ? theme.colorScheme.primary
+                                      : theme.textTheme.bodyMedium?.color
+                                            ?.withValues(alpha: 0.5),
+                                  letterSpacing: 0.4,
+                                ),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 4,
+                                  ),
+                                  child: Text(filter.label),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton(
+                  onPressed: () async {
+                    HapticFeedback.lightImpact();
+                    final next = await TagFilterSheet.show(context, selected);
+                    if (next != null) await _svc.selectFilter(next);
+                  },
+                  icon: const Icon(Icons.keyboard_arrow_down),
+                  color: theme.colorScheme.primary,
+                  iconSize: 22,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
+                  splashRadius: 20,
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFeedGrid() {
+    return ValueListenableBuilder<HomeItems>(
+      valueListenable: _svc.feed,
+      builder: (context, items, _) {
+        final width = MediaQuery.sizeOf(context).width;
+        final columns = width > 1200
+            ? 7
+            : width > 900
+            ? 5
+            : 3;
+        final itemWidth = (width - 40 - (columns - 1) * 12) / columns;
+        final titleHeight =
+            (MediaQuery.textScalerOf(context).scale(13) * 1.3).ceilToDouble() +
+            4.0;
+
+        return SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+          sliver: SliverGrid(
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: columns,
+              mainAxisSpacing: 12,
+              crossAxisSpacing: 12,
+              mainAxisExtent: itemWidth * 1.5 + 8 + titleHeight,
+            ),
+            delegate: SliverChildBuilderDelegate(
+              (_, index) {
+                final item = items[index];
+                return PostCard(
+                  item,
+                  key: ValueKey('feed_${item['bgmId'] ?? item['id'] ?? index}'),
+                  useCoverHero: false,
+                );
+              },
+              childCount: items.length,
+              addAutomaticKeepAlives: false,
+            ),
+          ),
+        );
+      },
+    );
+  }
+}

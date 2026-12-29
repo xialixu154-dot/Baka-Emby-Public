@@ -1,0 +1,651 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
+import 'package:baka/services/download/download_bandwidth_governor.dart';
+import 'package:path/path.dart' as paths;
+
+/// Only private IPv4 group-owner addresses can host a shared download session.
+/// Loopback is opt-in for isolated regression tests; never bind a wildcard.
+bool isSharedMediaPrivateAddress(
+  InternetAddress address, {
+  bool allowLoopbackForTesting = false,
+}) {
+  if (address.type != InternetAddressType.IPv4) return false;
+  final b = address.rawAddress;
+  if (b.length != 4 || b[3] == 255) return false;
+  if (allowLoopbackForTesting && b[0] == 127 && b[3] != 0) return true;
+  return (b[0] == 10 ||
+          b[0] == 172 && b[1] >= 16 && b[1] <= 31 ||
+          b[0] == 192 && b[1] == 168) &&
+      b[3] != 0;
+}
+
+String _opaque(int count) {
+  final random = Random.secure();
+  return base64Url
+      .encode(List<int>.generate(count, (_) => random.nextInt(256)))
+      .replaceAll('=', '');
+}
+
+/// Public session information. The TLS key is never serialized here.
+class SharedMediaPairing {
+  SharedMediaPairing({
+    required this.host,
+    required this.port,
+    required this.fingerprint,
+    required this.token,
+    bool allowLoopbackForTesting = false,
+  }) {
+    final address = InternetAddress.tryParse(host);
+    if (address == null ||
+        address.address != host ||
+        !isSharedMediaPrivateAddress(
+          address,
+          allowLoopbackForTesting: allowLoopbackForTesting,
+        ) ||
+        port < 1 ||
+        port > 65535 ||
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(fingerprint) ||
+        !RegExp(r'^[A-Za-z0-9_-]{43}$').hasMatch(token)) {
+      throw const FormatException('无效共享连接');
+    }
+    final raw = base64Url.decode(base64Url.normalize(token));
+    if (raw.length != 32 ||
+        base64Url.encode(raw).replaceAll('=', '') != token) {
+      throw const FormatException('无效共享连接');
+    }
+  }
+  final String host;
+  final int port;
+  final String fingerprint;
+  final String token;
+
+  Map<String, dynamic> toJson() => {
+    'v': 1,
+    'host': host,
+    'port': port,
+    'fingerprint': fingerprint,
+    'token': token,
+  };
+  String toShareString() => jsonEncode(toJson());
+}
+
+/// Ephemeral, one-use P-256 TLS identity created using Android JCA.
+/// Only the certificate DER fingerprint can be sent to the peer.
+class SharedMediaTlsIdentity {
+  SharedMediaTlsIdentity({
+    required List<int> certificateDer,
+    required List<int> privateKeyPkcs8,
+  }) : _certificateDer = Uint8List.fromList(certificateDer),
+       _privateKeyPkcs8 = Uint8List.fromList(privateKeyPkcs8) {
+    if (_certificateDer.isEmpty ||
+        _certificateDer.length > 32768 ||
+        _privateKeyPkcs8.isEmpty ||
+        _privateKeyPkcs8.length > 32768) {
+      throw const FormatException('无法创建加密身份');
+    }
+  }
+  final Uint8List _certificateDer;
+  final Uint8List _privateKeyPkcs8;
+  bool _used = false;
+
+  String get fingerprint => sha256.convert(_certificateDer).toString();
+
+  static List<int> _pem(String label, Uint8List bytes) {
+    final encoded = base64Encode(bytes);
+    final lines = <String>[];
+    for (var offset = 0; offset < encoded.length; offset += 64) {
+      lines.add(encoded.substring(offset, min(offset + 64, encoded.length)));
+    }
+    return utf8.encode(
+      '-----BEGIN $label-----\n${lines.join('\n')}\n-----END $label-----\n',
+    );
+  }
+
+  SecurityContext consume() {
+    if (_used) throw StateError('加密身份已使用');
+    _used = true;
+    final context = SecurityContext(withTrustedRoots: false)
+      ..minimumTlsProtocolVersion = TlsProtocolVersion.tls1_2;
+    List<int>? secretPem;
+    try {
+      context.useCertificateChainBytes(_pem('CERTIFICATE', _certificateDer));
+      secretPem = _pem('PRIVATE KEY', _privateKeyPkcs8);
+      context.usePrivateKeyBytes(secretPem);
+      return context;
+    } finally {
+      _privateKeyPkcs8.fillRange(0, _privateKeyPkcs8.length, 0);
+      if (secretPem != null) secretPem.fillRange(0, secretPem.length, 0);
+    }
+  }
+}
+
+/// The caller enumerates existing completed download tasks. It cannot
+/// accidentally expose an arbitrary path: the server additionally checks
+/// canonical path, media extension, completed length and live authorization.
+class SharedLibraryItem {
+  const SharedLibraryItem({
+    required this.filePath,
+    required this.title,
+    required this.filename,
+    this.episode,
+    this.season,
+    this.expectedSize,
+    required this.isStillAuthorized,
+  });
+  final String filePath, title, filename;
+  final String? episode;
+  final int? season, expectedSize;
+  final bool Function() isStillAuthorized;
+}
+
+/// Any externally sourced metadata is bounded and never allowed to expose a
+/// source URL, credentials, filesystem location or control characters.
+String sharedMediaLabel(
+  String value, {
+  String fallback = '影片',
+  int limit = 200,
+}) {
+  var text = value.replaceAll(RegExp(r'[\x00-\x1f\x7f]'), ' ').trim();
+  if (text.isEmpty ||
+      RegExp(
+        r'https?://|file://|emby://|[\\/]|(?:token|password|passwd|api[_-]?key|authorization)\s*[:=]|[?&][A-Za-z0-9_]+=',
+        caseSensitive: false,
+      ).hasMatch(text))
+    return fallback;
+  if (text.runes.length > limit) {
+    text = String.fromCharCodes(text.runes.take(limit));
+  }
+  return text;
+}
+
+const _extensions = {
+  '.mp4',
+  '.mkv',
+  '.mov',
+  '.webm',
+  '.avi',
+  '.ts',
+  '.m2ts',
+  '.flv',
+  '.mpeg',
+  '.mpg',
+  '.m4v',
+  '.wmv',
+  '.3gp',
+  '.ogv',
+  '.vob',
+};
+
+bool _isMediaName(String path) {
+  final name = paths.basename(path).toLowerCase();
+  return !RegExp(r'(?:^|[._-])(?:part|partial|tmp|temp|crdownload)(?:[._-]|$)')
+          .hasMatch(name) &&
+      _extensions.contains(paths.extension(name));
+}
+
+class _Entry {
+  const _Entry(this.id, this.item, this.path, this.size, this.modified);
+  final String id;
+  final SharedLibraryItem item;
+  final String path;
+  final int size;
+  final DateTime modified;
+  Map<String, dynamic> metadata() => {
+    'id': id,
+    'title': sharedMediaLabel(item.title),
+    'episode': item.episode == null
+        ? null
+        : sharedMediaLabel(item.episode!, fallback: '分集', limit: 100),
+    if (item.season != null && item.season! >= 0 && item.season! <= 999)
+      'season': item.season,
+    'size': size,
+    'filename': sharedMediaLabel(
+      item.filename,
+      fallback: 'video${paths.extension(path)}',
+      limit: 150,
+    ),
+  };
+}
+
+/// Dedicated local TLS server for app-owned downloaded files. There are no
+/// writes, redirects, external lookups, upstream credentials or URL queries.
+class SharedMediaServer {
+  SharedMediaServer._(
+    this._server,
+    this._root,
+    this._lexicalRoot,
+    this._entries,
+    this._pairing,
+    this._bandwidth,
+  );
+  final HttpServer _server;
+  final String _root, _lexicalRoot;
+  final Map<String, _Entry> _entries;
+  final SharedMediaPairing _pairing;
+  final DownloadBandwidthGovernor _bandwidth;
+  bool _closed = false;
+  int _activeRequests = 0;
+  Future<void>? _stopping;
+  final _opened = <RandomAccessFile>{};
+  final _requests = <Future<void>>{};
+  static const maxItems = 10000;
+  static const maxConcurrentRequests = 8;
+  static const streamChunkSize = 128 * 1024;
+  static const verifiedChunkSize = 4 * 1024 * 1024;
+
+  bool get running => !_closed;
+  SharedMediaPairing get pairing {
+    if (_closed) throw StateError('共享已停止');
+    return _pairing;
+  }
+
+  int get itemCount => _entries.length;
+
+  static Future<SharedMediaServer> start({
+    required InternetAddress host,
+    int port = 0,
+    required SharedMediaTlsIdentity identity,
+    required Directory root,
+    required Iterable<SharedLibraryItem> candidates,
+    bool allowLoopbackForTesting = false,
+    DownloadBandwidthGovernor? bandwidth,
+  }) async {
+    if (!isSharedMediaPrivateAddress(
+          host,
+          allowLoopbackForTesting: allowLoopbackForTesting,
+        ) ||
+        port < 0 ||
+        port > 65535)
+      throw const FormatException('必须绑定已建立的私有连接地址');
+    final canonicalRoot = paths.normalize(await root.resolveSymbolicLinks());
+    final normalizedRoot = paths.normalize(root.absolute.path);
+    // Android's /data/user/0 may be a trusted system alias for /data/data.
+    // Reject a root that itself is a symlink, but tolerate ancestor aliases
+    // by mapping app-owned descendant paths into the canonical root.
+    if (await FileSystemEntity.type(normalizedRoot, followLinks: false) !=
+            FileSystemEntityType.directory ||
+        await FileSystemEntity.type(canonicalRoot, followLinks: false) !=
+            FileSystemEntityType.directory) {
+      throw const FormatException('下载目录不安全');
+    }
+    final entries = <String, _Entry>{};
+    final seen = <String>{};
+    for (final item in candidates) {
+      if (entries.length >= maxItems) break;
+      try {
+        final path = await _checkedFile(canonicalRoot, normalizedRoot, item);
+        if (path == null || !seen.add(path.$1)) continue;
+        var id = _opaque(16);
+        while (entries.containsKey(id)) {
+          id = _opaque(16);
+        }
+        entries[id] = _Entry(id, item, path.$1, path.$2.size, path.$2.modified);
+      } catch (_) {
+        // Invalid/stale records never become remotely visible.
+      }
+    }
+    if (entries.isEmpty) throw const FormatException('没有可共享的已完成影片');
+    final fingerprint = identity.fingerprint;
+    final context = identity.consume();
+    final server = await HttpServer.bindSecure(
+      host,
+      port,
+      context,
+      shared: false,
+    );
+    try {
+      server.autoCompress = false;
+      server.idleTimeout = const Duration(seconds: 20);
+      final session = SharedMediaServer._(
+        server,
+        canonicalRoot,
+        normalizedRoot,
+        entries,
+        SharedMediaPairing(
+          host: host.address,
+          port: server.port,
+          fingerprint: fingerprint,
+          token: _opaque(32),
+          allowLoopbackForTesting: allowLoopbackForTesting,
+        ),
+        bandwidth ?? DownloadBandwidthGovernor.instance,
+      );
+      server.listen(session._accept, onError: (Object _, StackTrace __) {});
+      return session;
+    } catch (_) {
+      await server.close(force: true);
+      rethrow;
+    }
+  }
+
+  /// Symlinks in any component, parent escapes and partial files are refused.
+  /// The directory is app-owned private storage; no filesystem path is accepted
+  /// from a peer. Dart lacks O_NOFOLLOW; recheck after opening the descriptor.
+  static Future<(String, FileStat)?> _checkedFile(
+    String root,
+    String lexicalRoot,
+    SharedLibraryItem item,
+  ) async {
+    if (!item.isStillAuthorized() || !paths.isAbsolute(item.filePath))
+      return null;
+    final supplied = paths.normalize(item.filePath);
+    if (supplied != item.filePath || !_isMediaName(supplied)) return null;
+    final relative = paths.isWithin(lexicalRoot, supplied)
+        ? paths.relative(supplied, from: lexicalRoot)
+        : paths.isWithin(root, supplied)
+        ? paths.relative(supplied, from: root)
+        : null;
+    if (relative == null) return null;
+    final path = paths.normalize(paths.join(root, relative));
+    if (!paths.isWithin(root, path)) return null;
+    var current = root;
+    final parts = paths.split(relative);
+    for (var i = 0; i < parts.length; i++) {
+      final part = parts[i];
+      if (part == '.' || part == '..' || part.isEmpty) return null;
+      current = paths.join(current, part);
+      final type = await FileSystemEntity.type(current, followLinks: false);
+      if (type !=
+          (i == parts.length - 1
+              ? FileSystemEntityType.file
+              : FileSystemEntityType.directory))
+        return null;
+    }
+    final file = File(path);
+    if (paths.normalize(await file.resolveSymbolicLinks()) != path) return null;
+    final stat = await file.stat();
+    if (stat.type != FileSystemEntityType.file ||
+        stat.size <= 0 ||
+        (item.expectedSize != null &&
+            item.expectedSize! > 0 &&
+            item.expectedSize != stat.size))
+      return null;
+    if (!item.isStillAuthorized()) return null;
+    return (path, stat);
+  }
+
+  Future<bool> _available(_Entry entry) async {
+    if (_closed) return false;
+    try {
+      final checked = await _checkedFile(_root, _lexicalRoot, entry.item);
+      return !_closed &&
+          checked != null &&
+          checked.$1 == entry.path &&
+          checked.$2.size == entry.size &&
+          checked.$2.modified == entry.modified;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static bool _equalToken(String supplied, String expected) {
+    // Compare the fixed expected length even for malformed input.
+    int differs = supplied.length ^ expected.length;
+    for (var i = 0; i < expected.length; i++) {
+      differs |=
+          expected.codeUnitAt(i) ^
+          (i < supplied.length ? supplied.codeUnitAt(i) : 0);
+    }
+    return differs == 0;
+  }
+
+  bool _authenticated(HttpRequest request) {
+    if (_closed) return false;
+    final headers = request.headers[HttpHeaders.authorizationHeader];
+    return headers != null &&
+        headers.length == 1 &&
+        _equalToken(headers.single, 'Bearer ${_pairing.token}');
+  }
+
+  void _accept(HttpRequest request) {
+    final task = _handle(request);
+    _requests.add(task);
+    unawaited(task.whenComplete(() => _requests.remove(task)));
+  }
+
+  Future<void> _empty(HttpResponse response, int status) async {
+    response.statusCode = status;
+    response.contentLength = 0;
+    await response.close();
+  }
+
+  Future<void> _handle(HttpRequest request) async {
+    final response = request.response;
+    var counted = false;
+    try {
+      response.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
+      response.headers.set('X-Content-Type-Options', 'nosniff');
+      if (!_authenticated(request)) {
+        response.persistentConnection = false;
+        response.headers.set(HttpHeaders.wwwAuthenticateHeader, 'Bearer');
+        await _empty(response, HttpStatus.unauthorized);
+        return;
+      }
+      if (_activeRequests >= maxConcurrentRequests) {
+        response.persistentConnection = false;
+        if (request.headers['X-Baka-Verify-Sha256']?.singleOrNull == '1') {
+          response.headers.set('X-Baka-Transfer-Wait', 'busy');
+          response.headers.set('Retry-After', '1');
+        }
+        await _empty(response, HttpStatus.serviceUnavailable);
+        return;
+      }
+      _activeRequests++;
+      counted = true;
+      if (request.contentLength > 0 ||
+          request.headers[HttpHeaders.transferEncodingHeader] != null) {
+        response.persistentConnection = false;
+        await _empty(response, HttpStatus.badRequest);
+        return;
+      }
+      if (request.method != 'GET' && request.method != 'HEAD') {
+        response.headers.set(HttpHeaders.allowHeader, 'GET, HEAD');
+        await _empty(response, HttpStatus.methodNotAllowed);
+        return;
+      }
+      // Only exact canonical paths, no query, fragment, escapes or path
+      // traversal. The map is the only route from opaque ID to local path.
+      final raw = request.uri.toString();
+      if (raw == '/v1/library') {
+        if (request.method != 'GET') {
+          response.headers.set(HttpHeaders.allowHeader, 'GET');
+          await _empty(response, HttpStatus.methodNotAllowed);
+          return;
+        }
+        final items = <Map<String, dynamic>>[];
+        for (final entry in _entries.values) {
+          if (_closed) return;
+          if (await _available(entry)) items.add(entry.metadata());
+        }
+        if (_closed) return;
+        final bytes = utf8.encode(jsonEncode({'version': 1, 'items': items}));
+        response.headers.contentType = ContentType.json;
+        response.contentLength = bytes.length;
+        response.add(bytes);
+        await response.close();
+        return;
+      }
+      final route = RegExp(r'^/v1/media/([A-Za-z0-9_-]{22})$').firstMatch(raw);
+      final entry = route == null ? null : _entries[route.group(1)!];
+      if (entry == null || !await _available(entry)) {
+        await _empty(response, HttpStatus.notFound);
+        return;
+      }
+      await _serveMedia(request, entry);
+    } catch (_) {
+      // Never leak request URLs, token, filenames, OS paths or TLS details.
+      // If part of a payload was sent, disconnect rather than returning data
+      // from a mismatched representation or a stack trace.
+      try {
+        response.persistentConnection = false;
+        await response.close();
+      } catch (_) {}
+    } finally {
+      if (counted) _activeRequests--;
+    }
+  }
+
+  static String _mime(String path) =>
+      switch (paths.extension(path).toLowerCase()) {
+        '.mp4' || '.m4v' => 'video/mp4',
+        '.mov' => 'video/quicktime',
+        '.mkv' => 'video/x-matroska',
+        '.webm' => 'video/webm',
+        '.ts' || '.m2ts' => 'video/mp2t',
+        '.avi' => 'video/x-msvideo',
+        '.mpeg' || '.mpg' => 'video/mpeg',
+        '.ogv' => 'video/ogg',
+        '.3gp' => 'video/3gpp',
+        _ => 'application/octet-stream',
+      };
+
+  Future<void> _serveMedia(HttpRequest request, _Entry entry) async {
+    final response = request.response;
+    response.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+    response.headers.set(HttpHeaders.contentTypeHeader, _mime(entry.path));
+    final head = request.method == 'HEAD';
+    final limits = head ? null : request.headers[HttpHeaders.rangeHeader];
+    final range = limits == null ? null : _parseRange(limits, entry.size);
+    if (limits != null && range == null) {
+      response.headers.set(
+        HttpHeaders.contentRangeHeader,
+        'bytes */${entry.size}',
+      );
+      await _empty(response, HttpStatus.requestedRangeNotSatisfiable);
+      return;
+    }
+    final first = range?.$1 ?? 0, last = range?.$2 ?? entry.size - 1;
+    final verify = request.headers['X-Baka-Verify-Sha256'];
+    if (verify != null && (verify.length != 1 || verify.single != '1' ||
+        head || range == null || last - first + 1 > verifiedChunkSize)) {
+      await _empty(response, HttpStatus.badRequest);
+      return;
+    }
+    // Optional transfer only: wait out host playback. Normal Range is unchanged.
+    if (verify != null && (_bandwidth.policy.hold || _bandwidth.policy.bytesPerSecond != null)) {
+      response.headers.set('X-Baka-Transfer-Wait', 'playback');
+      response.headers.set('Retry-After', '1');
+      await _empty(response, HttpStatus.serviceUnavailable);
+      return;
+    }
+    if (head) {
+      response.statusCode = HttpStatus.ok;
+      response.contentLength = entry.size;
+      await response.close();
+      return;
+    }
+
+    final reader = await File(entry.path).open(mode: FileMode.read);
+    _opened.add(reader);
+    try {
+      // Open a single descriptor, validate again, then seek/read bounded
+      // chunks. Never use File.readAsBytes nor allocate the whole video.
+      if (!await _available(entry) || await reader.length() != entry.size) {
+        await _empty(response, HttpStatus.notFound);
+        return;
+      }
+      if (_closed) return;
+      await reader.setPosition(first);
+      if (verify != null) {
+        final length = last - first + 1;
+        final bytes = Uint8List(length);
+        var offset = 0;
+        while(offset < length && !_closed && entry.item.isStillAuthorized()) {
+          final count = await reader.readInto(bytes, offset, length);
+          if(count<=0)break;
+          offset+=count;
+        }
+        if(offset!=length || _closed || !await _available(entry) || await reader.length()!=entry.size){
+          await _empty(response,HttpStatus.notFound);
+          return;
+        }
+        response.statusCode=HttpStatus.partialContent;
+        response.headers.set(HttpHeaders.contentRangeHeader,'bytes $first-$last/${entry.size}');
+        response.headers.set('X-Baka-Sha256',sha256.convert(bytes).toString());
+        response.contentLength=length;
+        response.add(bytes);
+        await response.close();
+        return;
+      }
+      if (range != null) {
+        response.statusCode = HttpStatus.partialContent;
+        response.headers.set(
+          HttpHeaders.contentRangeHeader,
+          'bytes $first-$last/${entry.size}',
+        );
+      } else {
+        response.statusCode = HttpStatus.ok;
+      }
+      response.contentLength = last - first + 1;
+      response.bufferOutput = false;
+      var remaining = last - first + 1;
+      while (remaining > 0 && !_closed && entry.item.isStillAuthorized()) {
+        final bytes = await reader.read(min(remaining, streamChunkSize));
+        if (_closed || bytes.isEmpty) break;
+        response.add(bytes);
+        remaining -= bytes.length;
+        // Await sink backpressure for every chunk; no unbounded send queue.
+        await response.flush();
+      }
+      if (remaining != 0) {
+        response.persistentConnection = false;
+      }
+      await response.close();
+    } finally {
+      _opened.remove(reader);
+      try {
+        await reader.close();
+      } catch (_) {}
+    }
+  }
+
+  static (int, int)? _parseRange(List<String> header, int size) {
+    if (header.length != 1 || header.single.length > 100 || size <= 0)
+      return null;
+    final match = RegExp(r'^bytes=(\d*)-(\d*)$')
+        .firstMatch(header.single.trim());
+    if (match == null) return null;
+    final a = match.group(1)!, b = match.group(2)!;
+    if (a.isEmpty && b.isEmpty) return null;
+    if (a.isEmpty) {
+      final suffix = int.tryParse(b);
+      if (suffix == null || suffix <= 0) return null;
+      return (max(0, size - suffix), size - 1);
+    }
+    final first = int.tryParse(a);
+    if (first == null || first < 0 || first >= size) return null;
+    final last = b.isEmpty ? size - 1 : int.tryParse(b);
+    if (last == null || last < first) return null;
+    return (first, min(last, size - 1));
+  }
+
+  /// Revocation is immediate: mark closed before interrupting all sockets and
+  /// descriptors. A new session always creates a new token, IDs and TLS key.
+  Future<void> stop() {
+    _closed = true;
+    return _stopping ??= _stop();
+  }
+
+  Future<void> _stop() async {
+    await _server.close(force: true);
+    final readers = _opened.toList();
+    for (final reader in readers) {
+      try {
+        await reader.close();
+      } catch (_) {}
+    }
+    _opened.clear();
+    if (_requests.isNotEmpty) {
+      try {
+        await Future.wait(_requests.toList())
+            .timeout(const Duration(seconds: 3));
+      } catch (_) {}
+    }
+    _entries.clear();
+  }
+}

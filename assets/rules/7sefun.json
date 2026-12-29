@@ -1,0 +1,129 @@
+{
+  "format": "anx-rule/2",
+  "id": "7sefun",
+  "name": "七色番",
+  "baseUrl": "https://www.7sefun.top",
+  "iconUrl": "https://www.7sefun.top/pc/img/favicon.ico",
+  "description": "七色番提供最新番剧TV、剧场版在线高速播放，每日及时更新，是动漫迷的不二选择！",
+  "headers": {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "Accept": "*/*",
+    "Referer": "https://www.7sefun.top/"
+  },
+  "useWebview": true,
+  "search": [
+    {
+      "op": "fetch",
+      "url": "https://www.7sefun.top/vodsearch/-------------.html?wd={keyword}"
+    },
+    {
+      "op": "searchList",
+      "selectors": [
+        "a.video-wrapper[href^=\"/voddetail/\"]"
+      ],
+      "linkSelector": "",
+      "titleSelector": "img.videoimg",
+      "titleAttr": "alt",
+      "imageSelector": "img.videoimg",
+      "imageAttr": "src"
+    }
+  ],
+  "detail": [
+    {
+      "op": "follow"
+    },
+    {
+      "op": "episodes",
+      "listSelectors": [
+        ".vod-play-list-container"
+      ]
+    }
+  ],
+  "play": [
+    {
+      "op": "regex",
+      "pattern": "/vodplay/(\\d+)-",
+      "group": 1
+    },
+    {
+      "op": "setVar",
+      "name": "vodId",
+      "value": "{url:raw}"
+    },
+    {
+      "op": "fetch",
+      "url": "{episodeId:raw}"
+    },
+    {
+      "op": "setVar",
+      "name": "page",
+      "value": "{url:raw}"
+    },
+    {
+      "op": "regex",
+      "pattern": "\"from\":\"([^\"]*)\"",
+      "group": 1
+    },
+    {
+      "op": "setVar",
+      "name": "from",
+      "value": "{url:raw}"
+    },
+    {
+      "op": "template",
+      "value": "{page:raw}"
+    },
+    {
+      "op": "playerAaaa"
+    },
+    {
+      "op": "setVar",
+      "name": "playUrl",
+      "value": "{url:raw}"
+    },
+    {
+      "op": "first",
+      "branches": [
+        [
+          {
+            "op": "template",
+            "value": "{from:raw} {playUrl:raw}"
+          },
+          {
+            "op": "regex",
+            "pattern": "^(?!ndx )[^ ]+ (https?://\\S+\\.(?:m3u8|mp4|flv|mkv)(?:[?#]\\S*)?)$",
+            "group": 1,
+            "ignoreCase": true
+          }
+        ],
+        [
+          {
+            "op": "fetch",
+            "url": "/addons/dp/player/art.php?key=0&from={from}&id={vodId}&uid=0&url={playUrl:raw}&jump="
+          },
+          {
+            "op": "regex",
+            "pattern": "\"url\"\\s*:\\s*\"(https?:[^\"]+)\"",
+            "group": 1
+          }
+        ],
+        [
+          {
+            "op": "sniff",
+            "goal": "video",
+            "url": "{episodeId:raw}",
+            "followEmbeddedPlayer": true,
+            "timeoutMs": 45000
+          }
+        ]
+      ]
+    },
+    {
+      "op": "setMediaHeaders",
+      "headers": {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Referer": "https://www.7sefun.top/"
+      }
+    }
+  ]
+}

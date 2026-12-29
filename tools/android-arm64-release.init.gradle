@@ -1,0 +1,17 @@
+gradle.beforeProject { project ->
+    if (project.gradle.parent == null && project != project.rootProject) {
+        project.buildscript.configurations.configureEach { cfg ->
+            if (cfg.name == 'classpath') cfg.resolutionStrategy.force(
+                "com.android.tools.build:gradle:8.11.1",
+                "org.jetbrains.kotlin:kotlin-gradle-plugin:2.2.20")
+        }
+    }
+    if (project.name == 'jni') project.plugins.withId('com.android.library') {
+        project.extensions.getByName('androidComponents').finalizeDsl { android ->
+            android.defaultConfig.ndk.abiFilters.clear()
+            android.defaultConfig.ndk.abiFilters.add('arm64-v8a')
+            android.defaultConfig.externalNativeBuild.cmake.abiFilters.clear()
+            android.defaultConfig.externalNativeBuild.cmake.abiFilters.add('arm64-v8a')
+        }
+    }
+}

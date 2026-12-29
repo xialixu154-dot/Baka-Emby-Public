@@ -1,0 +1,2111 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:baka/app/navigation.dart';
+import 'package:baka/pages/media_library/storage_browser_page.dart';
+import 'package:baka/storage/webdav_playback_request.dart';
+import 'package:baka/playback/domain/playback_request.dart';
+import 'package:baka/playback/data/history_repository.dart';
+import 'package:baka/storage/storage_config.dart';
+import 'package:baka/storage/webdav_catalog.dart';
+import 'package:baka/storage/webdav_catalog_store.dart';
+import 'package:baka/storage/webdav_history.dart';
+import 'package:baka/storage/webdav_diagnostics.dart';
+import 'package:baka/storage/webdav_poster_lookup.dart';
+import 'package:baka/storage/webdav_metadata_assist.dart';
+import 'package:baka/storage/webdav_metadata_options.dart';
+import 'package:baka/storage/webdav_poster_disk_cache.dart';
+import 'package:baka/pages/media_library/webdav_metadata_settings.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:baka/storage/webdav_storage_provider.dart';
+import 'package:baka/pages/media_library/webdav_diagnostic_button.dart';
+import 'package:crypto/crypto.dart';
+import 'package:flutter/material.dart';
+import 'package:hive/hive.dart';
+
+class WebDavCatalogPage extends StatefulWidget {
+  const WebDavCatalogPage({
+    required this.config,
+    this.inHome = false,
+    this.providerOverride,
+    this.lookupFactory,
+    this.catalogDirectoryOverride,
+    this.onPlaybackRequested,
+    super.key,
+  });
+  final StorageConfig config;
+  final bool inHome;
+  // Dependency injection enables UI regression with a real local catalog and
+  // fixture clients, without contacting a private server or billable service.
+  final WebDavStorageProvider? providerOverride;
+  final WebDavPosterLookup Function()? lookupFactory;
+  final Directory? catalogDirectoryOverride;
+  final ValueChanged<PlaybackRequest>? onPlaybackRequested;
+  @override
+  WebDavCatalogPageState createState() => WebDavCatalogPageState();
+}
+
+// A page is not the owner of the index. Route changes (including Downloads)
+// must share the same live checkpoint and never race an older writer.
+class _CatalogSession {
+  WebDavCatalog? catalog;
+  WebDavCatalogStore? store;
+  Future<void> saving = Future.value();
+  Future<void>? scanFlight;
+  int users = 0, writes = 0;
+  bool online = true;
+}
+
+class WebDavCatalogPageState extends State<WebDavCatalogPage>
+    with WidgetsBindingObserver {
+  final _searchFocus = FocusNode();
+  final _searchController = TextEditingController();
+  final _history = const WebDavHistoryStore();
+  void openSearch() => _searchFocus.requestFocus();
+  late final _provider =
+      widget.providerOverride ?? WebDavStorageProvider(widget.config);
+  late final _key = sha256
+      .convert(utf8.encode(_provider.rootPath + '\n' + widget.config.username))
+      .toString();
+  late WebDavCatalog _catalog = WebDavCatalog(_provider.rootPath);
+  Box<String>? _posterCache;
+  static final _sessions = <String, _CatalogSession>{};
+  _CatalogSession? _session;
+  bool _loadFailure = false;
+  bool _migrated = false;
+  static void _pruneSessions() {
+    // Keep the latest idle index, not one giant in-memory library per account.
+    for (final key in _sessions.keys.toList()) {
+      if (_sessions.length <= 2) break;
+      final s = _sessions[key]!;
+      if (s.users == 0 && s.writes == 0 && s.scanFlight == null) {
+        _sessions.remove(key);
+      }
+    }
+  }
+
+  bool _explicitRepair = false;
+  bool _checkpointFailed = false;
+  WebDavPosterLookup _posterLookup = WebDavPosterLookup();
+  WebDavMetadataOptions _metadataOptions = const WebDavMetadataOptions();
+  WebDavPosterDiskCache? _disk;
+  final _artWaiting = <String, _ArtworkJob>{};
+  final _artActive = <String, Future<Uint8List?>>{};
+  int _artRunning = 0, _artEpoch = 0;
+  Timer? _backgroundTimer, _saveTimer, _metadataUiTimer;
+  bool _backgroundActive = false, _visible = true, _scrolling = false;
+  bool _appForeground = true;
+  int _segmentSteps = 0;
+  List<String> _backgroundKeys = const [];
+  int _backgroundCursor = 0, _backgroundCount = -1;
+  final _repairDone = <String>{};
+  final _repairRetryAfter = <String, DateTime>{};
+  final _localArtworkRetryAfter = <String, DateTime>{};
+  int _retryAfter = 0;
+  bool _onlinePosters = true;
+  int _folderLimit = 10000, _videoLimit = 60000;
+  bool get _atLimit =>
+      _segmentSteps >= 10000 ||
+      _catalog.scanned >= _folderLimit ||
+      _catalog.fileCount >= _videoLimit;
+  bool _loading = true, _running = false, _pause = true, _closed = false;
+  String _query = '';
+  int _filter = 0;
+  List<WebDavTitle> _visibleCards = const [];
+  WebDavCatalog? _sortedCatalog;
+  int _sortedRevision = -1, _sortedFiles = -1, _sortedFilter = -1;
+  String? _sortedQuery;
+  final _images = <String, Future<Uint8List?>>{};
+  final _retryAt = <String, DateTime>{};
+  Timer? _artTimer;
+  bool _checkingPoster = false;
+  DateTime _saved = DateTime.fromMillisecondsSinceEpoch(0);
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    _appForeground =
+        lifecycle == null || lifecycle == AppLifecycleState.resumed;
+    _load();
+    _backgroundTimer = Timer.periodic(
+      const Duration(seconds: 1),
+      (_) => _prefetch(),
+    );
+    _artTimer = Timer.periodic(const Duration(seconds: 10), (_) {
+      if (!mounted ||
+          _closed ||
+          !_onlinePosters ||
+          !_appForeground ||
+          !_visible)
+        return;
+      final now = DateTime.now();
+      final expired = _retryAt.entries
+          .where((e) => !now.isBefore(e.value))
+          .map((e) => e.key)
+          .toList();
+      if (expired.isNotEmpty) {
+        setState(() {
+          for (final key in expired) {
+            _images.remove(key);
+            _retryAt.remove(key);
+          }
+        });
+      }
+    });
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _visible =
+        TickerMode.of(context) && (ModalRoute.of(context)?.isCurrent ?? true);
+    if (_visible && _appForeground) {
+      _resumeWhenVisible();
+    } else if (_running && !_pause) {
+      _pause = true;
+      unawaited(_save());
+    }
+  }
+
+  void _resumeWhenVisible() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _closed || !_visible || !_appForeground) return;
+      _pumpArt();
+      // Showing the wall never starts a directory scan. Only an explicit
+      // Start/Continue/Check new button can do that.
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _appForeground = state == AppLifecycleState.resumed;
+    if (_appForeground) {
+      _resumeWhenVisible();
+    } else if (!_loading) {
+      if (mounted) setState(() => _pause = true);
+      unawaited(_save());
+    }
+  }
+
+  Future<void> _setPaused(bool paused) async {
+    if (!mounted || _closed) return;
+    setState(() => _pause = paused);
+    if (paused) await _save();
+  }
+
+  String? _metadataRead(String key) => _posterCache?.get(key);
+  Future<void> _metadataWrite(String key, String value) async {
+    final cache = _posterCache;
+    if (cache == null) throw StateError('metadata cache unavailable');
+    await cache.put(key, value);
+  }
+
+  void _configureLookup() {
+    _artEpoch++;
+    _posterLookup.dispose();
+    for (final job in _artWaiting.values) {
+      if (!job.result.isCompleted) job.result.complete(null);
+    }
+    _artWaiting.clear();
+    _artActive.clear();
+    _images.clear();
+    _retryAt.clear();
+    _posterLookup =
+        widget.lookupFactory?.call() ??
+        WebDavPosterLookup(
+          tmdbToken: _metadataOptions.tmdbToken,
+          assist:
+              _metadataOptions.deepSeekEnabled &&
+                  _metadataOptions.deepSeekKey.isNotEmpty &&
+                  _posterCache != null
+              ? DeepSeekMetadataAssist(
+                  token: _metadataOptions.deepSeekKey,
+                  readCache: _metadataRead,
+                  writeCache: _metadataWrite,
+                  diagnostic: WebDavPosterLookup.note,
+                  dailyLimit: _metadataOptions.dailyLimit,
+                )
+              : null,
+        );
+  }
+
+  Future<void> _openMetadataSettings() async {
+    final updated = await showWebDavMetadataSettings(
+      context,
+      _metadataOptions,
+      DeepSeekMetadataAssist.usageOf(_metadataRead),
+      online: _onlinePosters,
+      onOnlineChanged: _toggleOnline,
+      onTestPoster: _testPoster,
+      onRetryPoster: _retryArtwork,
+    );
+    if (updated == null || !mounted) return;
+    try {
+      await updated.save();
+    } catch (_) {
+      if (mounted)
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('无法安全保存配置，请重试')));
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _metadataOptions = updated;
+      _retryAfter = DateTime.now().millisecondsSinceEpoch;
+      _backgroundCursor = 0;
+      _configureLookup();
+    });
+  }
+
+  Future<void> _load() async {
+    try {
+      final dir =
+          widget.catalogDirectoryOverride ??
+          await getApplicationDocumentsDirectory();
+      if (!mounted || _closed) return;
+      final desktop =
+          Platform.isLinux || Platform.isWindows || Platform.isMacOS;
+      final legacy = widget.catalogDirectoryOverride == null && desktop
+          ? Directory.fromUri(dir.uri.resolve('baka/hive/'))
+          : dir;
+      final proposed = WebDavCatalogStore(dir, _key, legacyDirectory: legacy);
+      final old = _session;
+      final session =
+          old ?? (_sessions[proposed.sessionKey] ??= _CatalogSession());
+      if (old == null) {
+        session.users++;
+        _session = session;
+      }
+      session.store ??= proposed;
+      _pruneSessions();
+      // No opening the legacy Hive append log in memory; read this exact
+      // user's snapshot only. A damaged legacy file is never overwritten.
+      _pause = true;
+      await session.scanFlight;
+      await session.saving;
+      if (!mounted || _closed) return;
+      final existing = session.catalog;
+      if (existing != null) {
+        _catalog = existing;
+        _onlinePosters = session.online;
+      } else {
+        final result = await session.store!.load(_provider.rootPath);
+        _catalog = session.catalog ?? result.catalog;
+        session.catalog ??= _catalog;
+        _catalog = session.catalog!;
+        _onlinePosters = session.online = result.online;
+        _migrated = result.migrated;
+        WebDavDiagnostics.recordIndex(
+          'restore',
+          result.migrated
+              ? 'recovered'
+              : _catalog.fileCount > 0
+              ? 'complete'
+              : 'empty',
+          videos: _catalog.fileCount,
+        );
+      }
+      _checkpointFailed = false;
+      _loadFailure = false;
+    } catch (error) {
+      WebDavDiagnostics.recordIndex('restore', 'failed', error: error);
+      _checkpointFailed = true;
+      _loadFailure = true;
+      _pause = true;
+    }
+    try {
+      _posterCache = await Hive.openBox<String>('webdav_metadata_poster_v1');
+    } catch (_) {}
+    try {
+      _metadataOptions = await WebDavMetadataOptions.load();
+    } catch (_) {}
+    try {
+      final dir = await getTemporaryDirectory();
+      _disk = WebDavPosterDiskCache(
+        Directory('${dir.path}/baka_webdav_posters_v1'),
+      );
+    } catch (_) {}
+    if (!mounted) return;
+    _configureLookup();
+    _folderLimit = _catalog.scanned + 10000;
+    _videoLimit = _catalog.fileCount + 60000;
+    setState(() => _loading = false);
+    _resumeWhenVisible();
+    // Show recovered cards first. A failed migration write must not hide
+    // the existing in-memory index or modify the original legacy file.
+    if (_migrated && !_loadFailure) {
+      _migrated = false;
+      unawaited(_save());
+    }
+  }
+
+  Future<void> _retryIndex() async {
+    if (_loading || _running || _session?.scanFlight != null) return;
+    if (_loadFailure) {
+      setState(() {
+        _loading = true;
+        _checkpointFailed = false;
+      });
+      await _load();
+    } else {
+      setState(() => _checkpointFailed = false);
+      await _save();
+    }
+  }
+
+  Future<void> _startNewIndex() async {
+    if (!_loadFailure || _loading || _session?.scanFlight != null) return;
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('保留旧缓存并新建索引？'),
+        content: const Text('当前无法读取原索引。新建会从目录开始扫描，但不会删除原索引文件、已下载影片或账号。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('新建索引'),
+          ),
+        ],
+      ),
+    );
+    if (accepted != true || !mounted || _closed) return;
+    final session = _session;
+    if (session == null || session.store == null) return;
+    try {
+      await session.store!.preserveFailedSnapshots();
+      if (!mounted || _closed) return;
+      setState(() {
+        _catalog = WebDavCatalog(_provider.rootPath);
+        session.catalog = _catalog;
+        _loadFailure = false;
+        _checkpointFailed = false;
+        _pause = true;
+      });
+    } catch (error) {
+      WebDavDiagnostics.recordIndex('retry', 'failed', error: error);
+    }
+  }
+
+  Future<void> _save() {
+    final session = _session;
+    final store = session?.store;
+    if (session == null ||
+        store == null ||
+        session.catalog == null ||
+        _checkpointFailed ||
+        _loadFailure)
+      return Future.value();
+    final catalog = session.catalog!;
+    session.writes++;
+    return session.saving = session.saving.then((_) async {
+      try {
+        await store.save(catalog);
+        try {
+          await store.setOnline(session.online);
+        } catch (_) {}
+        _saved = DateTime.now();
+        WebDavDiagnostics.recordIndex(
+          'save',
+          'complete',
+          videos: catalog.fileCount,
+        );
+      } catch (error) {
+        WebDavDiagnostics.recordIndex(
+          'save',
+          'failed',
+          error: error,
+          videos: catalog.fileCount,
+        );
+        if (mounted && !_closed)
+          setState(() {
+            _checkpointFailed = true;
+            _pause = true;
+          });
+      } finally {
+        session.writes--;
+        _pruneSessions();
+      }
+    });
+  }
+
+  void _scheduleSave() {
+    // Avoid persisting the whole 60k-video catalog on every poster result.
+    _saveTimer ??= Timer(const Duration(seconds: 15), () {
+      _saveTimer = null;
+      unawaited(_save());
+    });
+  }
+
+  Future<void> _scan() async {
+    final session = _session;
+    if (_running ||
+        _closed ||
+        _loading ||
+        _checkpointFailed ||
+        _pause ||
+        !_visible ||
+        !_appForeground ||
+        session == null ||
+        session.scanFlight != null)
+      return;
+    final flight = Completer<void>();
+    session.scanFlight = flight.future;
+    setState(() => _running = true);
+    var ticks = 0;
+    try {
+      while (!_pause &&
+          !_checkpointFailed &&
+          !_closed &&
+          _visible &&
+          _appForeground &&
+          _catalog.pending.isNotEmpty &&
+          !_atLimit) {
+        await _catalog.step(_provider, cancelled: () => _closed);
+        // Finish only the directory already in flight on Pause. Its result
+        // and child queue are committed; no previously read folder is lost.
+        ticks++;
+        _segmentSteps++;
+        if (!_closed && mounted && (ticks < 6 || ticks % 12 == 0))
+          setState(() {});
+        if (DateTime.now().difference(_saved).inSeconds >= 30) await _save();
+        // Yield and avoid flooding a shared WebDAV host.
+        await Future<void>.delayed(const Duration(milliseconds: 65));
+      }
+    } finally {
+      // Pause is sticky across route and lifecycle changes. No auto-resume.
+      if (mounted && !_closed) {
+        setState(() {
+          _running = false;
+          _pause = true;
+        });
+      }
+      try {
+        await _save();
+      } finally {
+        session.scanFlight = null;
+        flight.complete();
+        if (mounted && !_closed) setState(() {});
+      }
+    }
+  }
+
+  Future<void> _incremental() async {
+    if (_running ||
+        _closed ||
+        _loading ||
+        _checkpointFailed ||
+        _session?.scanFlight != null)
+      return;
+    if (_catalog.pending.isEmpty) _catalog.queueIncremental();
+    _folderLimit = _catalog.scanned + 10000;
+    _videoLimit = _catalog.fileCount + 60000;
+    _segmentSteps = 0;
+    await _setPaused(false);
+    if (mounted) await _scan();
+  }
+
+  @override
+  void dispose() {
+    _closed = true;
+    _pause = true;
+    WidgetsBinding.instance.removeObserver(this);
+    _artTimer?.cancel();
+    _backgroundTimer?.cancel();
+    _metadataUiTimer?.cancel();
+    _saveTimer?.cancel();
+    _saveTimer = null;
+    // Always flush the live checkpoint when leaving, even if there was no
+    // poster timer scheduled. The in-flight scan also flushes on completion.
+    if (!_loading) unawaited(_save());
+    if (_session case final session?) {
+      session.users--;
+    }
+    _pruneSessions();
+    _artEpoch++;
+    for (final job in _artWaiting.values) {
+      if (!job.result.isCompleted) job.result.complete(null);
+    }
+    _artWaiting.clear();
+    _provider.dispose();
+    _posterLookup.dispose();
+    _searchFocus.dispose();
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _toggleOnline(bool enabled) async {
+    setState(() {
+      _onlinePosters = enabled;
+      _configureLookup();
+      if (enabled) _backgroundCursor = 0;
+    });
+    try {
+      if (_session case final session?) {
+        session.online = enabled;
+        await session.store?.setOnline(enabled);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _continueScan() async {
+    if (_running || _checkpointFailed || _session?.scanFlight != null) return;
+    if (_atLimit) {
+      _folderLimit = _catalog.scanned + 10000;
+      _videoLimit = _catalog.fileCount + 60000;
+      _segmentSteps = 0;
+    }
+    await _setPaused(false);
+    if (mounted) await _scan();
+  }
+
+  Future<bool> _validImage(Uint8List bytes) async {
+    if (bytes.isEmpty || _closed) return false;
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
+    ui.Codec? codec;
+    ui.Image? frame;
+    try {
+      buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      if (descriptor.width <= 0 ||
+          descriptor.height <= 0 ||
+          descriptor.width > 8192 ||
+          descriptor.height > 8192 ||
+          descriptor.width * descriptor.height > 20000000)
+        return false;
+      codec = await descriptor.instantiateCodec(targetWidth: 64);
+      frame = (await codec.getNextFrame()).image;
+      return frame.width > 0 && frame.height > 0;
+    } catch (_) {
+      return false;
+    } finally {
+      frame?.dispose();
+      codec?.dispose();
+      descriptor?.dispose();
+      buffer?.dispose();
+    }
+  }
+
+  String _titleKey(WebDavTitle t) => sha256
+      .convert(
+        utf8.encode(
+          jsonEncode([
+            '#',
+            WebDavPosterLookup.normalize(t.metadataTitle ?? t.title),
+            t.year ?? '',
+            t.series,
+            t.verifiedImdb ? (t.imdb ?? '') : '',
+            t.verifiedTmdb ? (t.tmdb ?? '') : '',
+          ]),
+        ),
+      )
+      .toString();
+  String _manualKey(WebDavTitle t) =>
+      'manual:' + sha256.convert(utf8.encode(_key + '|' + t.key)).toString();
+  PosterMatch? _readMatch(String key) {
+    try {
+      final saved = _posterCache?.get(key);
+      if (saved == null) return null;
+      final match = PosterMatch.fromJson(jsonDecode(saved) as Map);
+      return WebDavPosterLookup.allowedImage(match.url) ? match : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _rememberVerified(
+    WebDavTitle t,
+    PosterMatch match, {
+    bool manual = false,
+  }) {
+    final before = (
+      t.imdb,
+      t.tmdb,
+      t.metadataTitle,
+      t.year,
+      t.verifiedImdb,
+      t.verifiedTmdb,
+    );
+    if (manual) {
+      t.imdb = match.verifiedImdb;
+      t.verifiedImdb = t.imdb != null;
+      t.tmdb = match.verifiedTmdb;
+      t.verifiedTmdb = t.tmdb != null;
+      if (match.title != null && safeMediaTitle(match.title!))
+        t.metadataTitle = match.title;
+      if (match.year != null) t.year = match.year;
+    } else {
+      // If a trusted NFO id already exists, don't overwrite it with inferred metadata.
+      if (!t.verifiedImdb &&
+          match.verifiedImdb != null &&
+          (!t.verifiedTmdb || match.verifiedTmdb == t.tmdb)) {
+        t.imdb = match.verifiedImdb;
+        t.verifiedImdb = true;
+      }
+      if (!t.verifiedTmdb &&
+          match.verifiedTmdb != null &&
+          (!t.verifiedImdb || match.verifiedImdb == t.imdb)) {
+        t.tmdb = match.verifiedTmdb;
+        t.verifiedTmdb = true;
+      }
+      t.year ??= match.year;
+      if (t.metadataTitle == null &&
+          match.title != null &&
+          safeMediaTitle(match.title!))
+        t.metadataTitle = match.title;
+    }
+    if (before !=
+        (
+          t.imdb,
+          t.tmdb,
+          t.metadataTitle,
+          t.year,
+          t.verifiedImdb,
+          t.verifiedTmdb,
+        )) {
+      _catalog.noteMetadataChanged(t);
+      _scheduleSave();
+      _scheduleUiRefresh();
+    }
+  }
+
+  void _scheduleUiRefresh() {
+    if (!mounted || _closed || _scrolling) return;
+    _metadataUiTimer ??= Timer(const Duration(milliseconds: 700), () {
+      _metadataUiTimer = null;
+      if (mounted && !_closed && !_scrolling) setState(() {});
+    });
+  }
+
+  bool _currentArt(int epoch) => !_closed && epoch == _artEpoch;
+
+  Future<Uint8List?> _remoteImage(
+    PosterMatch match,
+    WebDavPosterLookup lookup,
+    int epoch,
+  ) async {
+    if (!WebDavPosterLookup.allowedImage(match.url) || !_currentArt(epoch))
+      return null;
+    final cached = await _disk?.read(match.url);
+    if (!_currentArt(epoch)) return null;
+    if (cached != null) {
+      if (await _validImage(cached) && _currentArt(epoch)) return cached;
+      await _disk?.remove(match.url);
+    }
+    if (!_onlinePosters || !_currentArt(epoch)) return null;
+    final image = await lookup.image(match.url);
+    final valid = image != null && await _validImage(image);
+    if (valid && _currentArt(epoch)) {
+      unawaited(_disk?.write(match.url, image!) ?? Future.value());
+      return image;
+    }
+    if (image != null) WebDavPosterLookup.note('imageDecode', 'invalidImage');
+    return null;
+  }
+
+  Future<Uint8List?> _fetchArtwork(
+    WebDavTitle t,
+    bool visible,
+    int epoch,
+  ) async {
+    final lookup = _posterLookup;
+    if (!_currentArt(epoch)) return null;
+    try {
+      // Explicit corrections always take precedence over a stale local poster.
+      final manual = _readMatch(_manualKey(t));
+      if (manual != null) {
+        final image = await _remoteImage(manual, lookup, epoch);
+        if (image != null && _currentArt(epoch))
+          _rememberVerified(t, manual, manual: true);
+        return image;
+      }
+      // Old indexes can be repaired lazily; no compulsory full re-scan.
+      final repairKey =
+          'repair:v2:' +
+          sha256.convert(utf8.encode(_key + '|' + t.key)).toString();
+      final repairedAt = int.tryParse(_posterCache?.get(repairKey) ?? '') ?? 0;
+      final needsRepair =
+          (t.poster == null || (!t.verifiedImdb && !t.verifiedTmdb));
+      if (_explicitRepair &&
+          needsRepair &&
+          !_repairDone.contains(repairKey) &&
+          !DateTime.now().isBefore(
+            _repairRetryAfter[repairKey] ??
+                DateTime.fromMillisecondsSinceEpoch(0),
+          ) &&
+          DateTime.now().millisecondsSinceEpoch - repairedAt > 21600000) {
+        _repairDone.add(repairKey);
+        if (_repairDone.length > 512) _repairDone.remove(_repairDone.first);
+        var failed = false;
+        final changed = await _catalog.repairTitle(
+          _provider,
+          t,
+          onRetry: () {
+            failed = true;
+          },
+        );
+        if (!_currentArt(epoch)) return null;
+        if (failed) {
+          _repairDone.remove(repairKey);
+          _repairRetryAfter[repairKey] = DateTime.now().add(
+            const Duration(minutes: 5),
+          );
+          if (_repairRetryAfter.length > 512)
+            _repairRetryAfter.remove(_repairRetryAfter.keys.first);
+        } else {
+          _repairRetryAfter.remove(repairKey);
+          try {
+            await _posterCache?.put(
+              repairKey,
+              DateTime.now().millisecondsSinceEpoch.toString(),
+            );
+          } catch (_) {}
+        }
+        if (changed) {
+          _scheduleSave();
+          _scheduleUiRefresh();
+        }
+      }
+      final local = t.poster;
+      if (local != null &&
+          _currentArt(epoch) &&
+          !DateTime.now().isBefore(
+            _localArtworkRetryAfter[local] ??
+                DateTime.fromMillisecondsSinceEpoch(0),
+          )) {
+        try {
+          final bytes = await _provider.readSidecar(
+            local,
+            maxBytes: 2 * 1024 * 1024,
+          );
+          if (await _validImage(bytes) && _currentArt(epoch)) {
+            WebDavPosterLookup.note('localPoster', 'complete');
+            return bytes;
+          }
+          WebDavPosterLookup.note('localPoster', 'invalidImage');
+        } catch (error) {
+          WebDavPosterLookup.note(
+            'localPoster',
+            error is FormatException ? 'invalidSidecar' : 'failed',
+          );
+        }
+        _localArtworkRetryAfter[local] = DateTime.now().add(
+          const Duration(minutes: 5),
+        );
+        if (_localArtworkRetryAfter.length > 512)
+          _localArtworkRetryAfter.remove(_localArtworkRetryAfter.keys.first);
+      }
+      if (!_currentArt(epoch)) return null;
+      final key = _titleKey(t);
+      var match = _readMatch(key);
+      // Recover the previous version's exact-title Cinemeta metadata cache
+      // only when it didn't depend on an unverified old work identifier.
+      if (match == null &&
+          (t.imdb == null || t.verifiedImdb) &&
+          t.tmdb == null) {
+        final legacy = sha256
+            .convert(
+              utf8.encode(
+                '#' +
+                    WebDavPosterLookup.normalize(t.title) +
+                    '|' +
+                    (t.year ?? '') +
+                    '|' +
+                    t.series.toString() +
+                    '|' +
+                    (t.imdb ?? ''),
+              ),
+            )
+            .toString();
+        final prior = _readMatch(legacy);
+        if (prior?.source == 'Cinemeta') match = prior;
+      }
+
+      if (match != null) {
+        final image = await _remoteImage(match, lookup, epoch);
+        if (image != null && _currentArt(epoch)) {
+          _rememberVerified(t, match);
+          final newKey = _titleKey(t);
+          if (_readMatch(newKey) == null) {
+            try {
+              await _posterCache?.put(newKey, jsonEncode(match.toJson()));
+            } catch (_) {}
+          }
+          return image;
+        }
+        if (_onlinePosters && _currentArt(epoch)) {
+          try {
+            await _posterCache?.delete(key);
+          } catch (_) {}
+        }
+      }
+      if (!_onlinePosters ||
+          !_currentArt(epoch) ||
+          (!WebDavPosterLookup.validTitle(t.metadataTitle ?? t.title) &&
+              !t.verifiedImdb &&
+              !t.verifiedTmdb))
+        return null;
+      final missAt = int.tryParse(_posterCache?.get('miss:' + key) ?? '') ?? 0;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      if (missAt >= _retryAfter && now - missAt < 300000) return null;
+      match = await lookup.lookup(
+        title: t.metadataTitle ?? t.title,
+        series: t.series,
+        year: t.year,
+        imdb: t.verifiedImdb ? t.imdb : null,
+        tmdb: t.verifiedTmdb ? t.tmdb : null,
+        visible: visible,
+      );
+      if (!_currentArt(epoch)) return null;
+      if (match != null) {
+        var image = await _remoteImage(match, lookup, epoch);
+        if (image == null && _currentArt(epoch)) {
+          final alternative = await lookup.lookup(
+            title: t.metadataTitle ?? t.title,
+            series: t.series,
+            year: t.year,
+            imdb: t.verifiedImdb ? t.imdb : match.verifiedImdb,
+            tmdb: t.verifiedTmdb ? t.tmdb : match.verifiedTmdb,
+            visible: visible,
+            allowAi: false,
+            excludedSources: {match.source},
+          );
+          if (alternative != null && alternative.url != match.url) {
+            final bytes = await _remoteImage(alternative, lookup, epoch);
+            if (bytes != null) {
+              image = bytes;
+              match = alternative;
+            }
+          }
+        }
+        if (image != null && _currentArt(epoch)) {
+          _rememberVerified(t, match);
+          final encoded = jsonEncode(match.toJson());
+          try {
+            // Cache both the original and enriched identity to avoid rework.
+            await _posterCache?.put(key, encoded);
+            final enriched = _titleKey(t);
+            if (enriched != key) await _posterCache?.put(enriched, encoded);
+          } catch (_) {}
+          return image;
+        }
+      }
+      // Temporary negative cache; explicit retry overrides it. No permanent blanks.
+      if (_currentArt(epoch)) {
+        try {
+          await _posterCache?.put(
+            'miss:' + key,
+            DateTime.now().millisecondsSinceEpoch.toString(),
+          );
+        } catch (_) {}
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String _artKey(WebDavTitle t) =>
+      t.key + '|' + (t.poster ?? '') + '|' + _artEpoch.toString();
+  Future<Uint8List?> _scheduleArt(WebDavTitle t, {required bool visible}) {
+    if (_closed) return Future.value(null);
+    final key = _artKey(t);
+    final active = _artActive[key];
+    if (active != null) return active;
+    final waiting = _artWaiting[key];
+    if (waiting != null) {
+      if (visible) waiting.visible = true;
+      return waiting.result.future;
+    }
+    if (_artWaiting.length >= 48) return Future.value(null);
+    final job = _ArtworkJob(t, visible);
+    _artWaiting[key] = job;
+    _pumpArt();
+    return job.result.future;
+  }
+
+  void _pumpArt() {
+    while (!_closed &&
+        _visible &&
+        _appForeground &&
+        _artRunning < 3 &&
+        _artWaiting.isNotEmpty) {
+      final first =
+          _artWaiting.entries.where((e) => e.value.visible).firstOrNull ??
+          _artWaiting.entries.first;
+      final key = first.key, job = first.value, epoch = _artEpoch;
+      _artWaiting.remove(key);
+      _artRunning++;
+      _artActive[key] = job.result.future;
+      unawaited(() async {
+        Uint8List? bytes;
+        try {
+          bytes = await _fetchArtwork(job.title, job.visible, epoch);
+        } catch (_) {
+        } finally {
+          _artRunning--;
+          if (identical(_artActive[key], job.result.future))
+            _artActive.remove(key);
+          if (!job.result.isCompleted)
+            job.result.complete(_currentArt(epoch) ? bytes : null);
+          _pumpArt();
+        }
+      }());
+    }
+  }
+
+  Future<Uint8List?> _art(WebDavTitle t) {
+    final key = _artKey(t);
+    final old = _images.remove(key);
+    final result =
+        old ??
+        _scheduleArt(t, visible: true).then((bytes) {
+          if (bytes == null && !_closed) {
+            _retryAt[key] = DateTime.now().add(
+              Duration(
+                seconds: _artWaiting.isNotEmpty || _artRunning >= 3 ? 10 : 90,
+              ),
+            );
+            if (_retryAt.length > 120) _retryAt.remove(_retryAt.keys.first);
+          }
+          return bytes;
+        });
+    _images[key] = result;
+    if (_images.length > 32) {
+      final evicted = _images.keys.first;
+      _images.remove(evicted);
+      _retryAt.remove(evicted);
+    }
+    return result;
+  }
+
+  Future<void> _prefetch() async {
+    if (!mounted ||
+        _closed ||
+        _loading ||
+        _running ||
+        !_visible ||
+        !_appForeground ||
+        !_onlinePosters ||
+        !_metadataOptions.background ||
+        _backgroundActive ||
+        _artRunning > 0 ||
+        _artWaiting.isNotEmpty)
+      return;
+    if (_backgroundCount != _catalog.titles.length) {
+      _backgroundKeys = _catalog.titles.keys.toList(growable: false);
+      _backgroundCount = _backgroundKeys.length;
+      _backgroundCursor = 0;
+    }
+    // Don't rescan a huge catalog after each timeout. Continue where left off.
+    if (_backgroundCursor >= _backgroundKeys.length) return;
+    _backgroundActive = true;
+    try {
+      for (
+        var attempts = 0;
+        attempts < 12 && _backgroundCursor < _backgroundKeys.length;
+        attempts++
+      ) {
+        final title = _catalog.titles[_backgroundKeys[_backgroundCursor++]];
+        if (title == null || _images.containsKey(_artKey(title))) continue;
+        await _scheduleArt(title, visible: false);
+        break;
+      }
+    } finally {
+      _backgroundActive = false;
+    }
+  }
+
+  void _retryArtwork() {
+    // A metadata-directory repair is explicit, never a side effect of
+    // reopening the wall. Ordinary matching still uses cached NFO/IDs,
+    // local poster paths and online film databases.
+    _explicitRepair = true;
+    _repairRetryAfter.clear();
+    _localArtworkRetryAfter.clear();
+    setState(() {
+      _retryAfter = DateTime.now().millisecondsSinceEpoch;
+      _configureLookup();
+      _backgroundCursor = 0;
+    });
+  }
+
+  Future<void> _posterActions(WebDavTitle t) async {
+    final selected = await showModalBottomSheet<String>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Wrap(
+          children: [
+            ListTile(
+              title: Text(t.metadataTitle ?? t.title),
+              subtitle: const Text('海报匹配'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.refresh),
+              title: const Text('重新匹配海报'),
+              onTap: () => Navigator.pop(ctx, 'retry'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.edit_outlined),
+              title: const Text('手动纠正匹配'),
+              onTap: () => Navigator.pop(ctx, 'manual'),
+            ),
+            if (_readMatch(_manualKey(t)) != null)
+              ListTile(
+                leading: const Icon(Icons.undo),
+                title: const Text('移除手动海报覆盖'),
+                onTap: () => Navigator.pop(ctx, 'reset'),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || selected == null) return;
+    if (selected == 'manual') {
+      await _manualCorrect(t);
+      return;
+    }
+    if (selected == 'reset') {
+      try {
+        final saved = _posterCache?.get(_manualKey(t));
+        final previous = saved == null
+            ? null
+            : (jsonDecode(saved) as Map)['previous'];
+        await _posterCache?.delete(_manualKey(t));
+        if (previous is Map) {
+          t.imdb = previous['imdb'] as String?;
+          t.verifiedImdb = previous['verifiedImdb'] == true;
+          t.tmdb = previous['tmdb'] as String?;
+          t.verifiedTmdb = previous['verifiedTmdb'] == true;
+          t.metadataTitle = previous['title'] as String?;
+          t.year = previous['year'] as String?;
+          _catalog.noteMetadataChanged(t);
+          _scheduleSave();
+        }
+      } catch (_) {}
+    }
+    try {
+      await _posterCache?.delete(_titleKey(t));
+      await _posterCache?.delete('miss:' + _titleKey(t));
+    } catch (_) {}
+    if (mounted) _retryArtwork();
+  }
+
+  Future<void> _manualCorrect(WebDavTitle t) async {
+    if (!_onlinePosters) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('请先开启联网匹配海报')));
+      return;
+    }
+    final name = TextEditingController(text: t.metadataTitle ?? t.title),
+        year = TextEditingController(text: t.year ?? ''),
+        id = TextEditingController();
+    String? error;
+    (String, String?, String?, String?)? query;
+    try {
+      query = await showDialog<(String, String?, String?, String?)>(
+        context: context,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, update) => AlertDialog(
+            title: const Text('手动纠正匹配'),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(
+                    controller: name,
+                    decoration: const InputDecoration(labelText: '正确片名'),
+                  ),
+                  TextField(
+                    controller: year,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(labelText: '年份（可选）'),
+                  ),
+                  TextField(
+                    controller: id,
+                    decoration: const InputDecoration(
+                      labelText: 'IMDb tt… 或 TMDB 数字编号（可选）',
+                    ),
+                  ),
+                  if (error != null)
+                    Text(
+                      error!,
+                      style: TextStyle(color: Theme.of(ctx).colorScheme.error),
+                    ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  final n = name.text.trim(),
+                      y = year.text.trim(),
+                      value = id.text.trim();
+                  final imdb = WebDavPosterLookup.validImdbId(value)
+                          ? value
+                          : null,
+                      tmdb = WebDavPosterLookup.validTmdbId(value)
+                          ? value
+                          : null;
+                  if ((!WebDavPosterLookup.validTitle(n) &&
+                          imdb == null &&
+                          tmdb == null) ||
+                      (y.isNotEmpty &&
+                          !RegExp(r'^(19|20)\d{2}$').hasMatch(y)) ||
+                      (value.isNotEmpty && imdb == null && tmdb == null)) {
+                    update(() => error = '请填写有效片名、年份或影视编号');
+                    return;
+                  }
+                  if (tmdb != null && _metadataOptions.tmdbToken.isEmpty) {
+                    update(
+                      () =>
+                          error = '按 TMDB 编号查找需要在海报设置填写你自己的 Read Access Token',
+                    );
+                    return;
+                  }
+                  Navigator.pop(ctx, (n, y.isEmpty ? null : y, imdb, tmdb));
+                },
+                child: const Text('查询'),
+              ),
+            ],
+          ),
+        ),
+      );
+    } finally {
+      name.dispose();
+      year.dispose();
+      id.dispose();
+    }
+    if (query == null || !mounted) return;
+    final epoch = _artEpoch, lookup = _posterLookup;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(const SnackBar(content: Text('正在核对真实影视资料…')));
+    final match = await lookup.lookup(
+      title: query.$1,
+      series: t.series,
+      year: query.$2,
+      imdb: query.$3,
+      tmdb: query.$4,
+      onlyId: query.$3 != null || query.$4 != null,
+      allowAi: false,
+    );
+    final image = match == null
+        ? null
+        : await _remoteImage(match, lookup, epoch);
+    if (!mounted || !_currentArt(epoch)) return;
+    if (match == null || image == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('没有找到唯一、可验证的海报，请检查片名、年份或编号')),
+      );
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('确认这个匹配？'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              height: 180,
+              child: Image.memory(image, fit: BoxFit.contain),
+            ),
+            Text(
+              [
+                match.title ?? query!.$1,
+                if (match.year != null) match.year!,
+                match.source,
+                match.id,
+              ].join(' · '),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('保存匹配'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted || !_currentArt(epoch)) return;
+    try {
+      final raw = _posterCache?.get(_manualKey(t));
+      Map? previous;
+      try {
+        if (raw != null)
+          previous = (jsonDecode(raw) as Map)['previous'] as Map?;
+      } catch (_) {}
+      await _metadataWrite(
+        _manualKey(t),
+        jsonEncode({
+          ...match.toJson(),
+          'previous':
+              previous ??
+              {
+                'imdb': t.imdb,
+                'verifiedImdb': t.verifiedImdb,
+                'tmdb': t.tmdb,
+                'verifiedTmdb': t.verifiedTmdb,
+                'title': t.metadataTitle,
+                'year': t.year,
+              },
+        }),
+      );
+    } catch (_) {
+      if (mounted)
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('无法保存手动匹配')));
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _configureLookup();
+      _rememberVerified(t, match, manual: true);
+      _sortedCatalog = null;
+      final key = _artKey(t);
+      _images[key] = Future.value(image);
+      _retryAt.remove(key);
+    });
+  }
+
+  Future<void> _testPoster() async {
+    if (_checkingPoster) return;
+    setState(() => _checkingPoster = true);
+    final fetched = await _posterLookup.testKnownPoster();
+    final bytes = fetched != null && await _validImage(fetched)
+        ? fetched
+        : null;
+    if (!mounted) return;
+    setState(() => _checkingPoster = false);
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(bytes == null ? '海报网络测试失败' : '海报网络测试成功'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (bytes != null)
+              SizedBox(
+                height: 220,
+                child: Image.memory(
+                  bytes,
+                  fit: BoxFit.contain,
+                  errorBuilder: (_, __, ___) => const Text('收到图片数据，但解码失败'),
+                ),
+              ),
+            Text(
+              bytes == null
+                  ? '请复制右上角诊断。目录正常不代表海报接口可用。'
+                  : '固定样片《星际穿越》的海报可读取；实际片名仍须准确匹配。',
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _submitSearch(String value) async {
+    final term = value.trim();
+    _searchFocus.unfocus();
+    if (_query != term) setState(() => _query = term);
+    if (_searchController.text != term) {
+      _searchController.value = TextEditingValue(
+        text: term,
+        selection: TextSelection.collapsed(offset: term.length),
+      );
+    }
+    try {
+      await _history.recordSearch(_provider.routeScope, term);
+    } catch (_) {
+      // Search works even if the local history disk write fails.
+    }
+  }
+
+  Future<void> _showSearchHistory() async {
+    final scope = _provider.routeScope;
+    _searchFocus.unfocus();
+    final selected = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: StatefulBuilder(
+          builder: (ctx, refresh) {
+            final rows = _history.searches(scope);
+            return SizedBox(
+              height: MediaQuery.sizeOf(ctx).height * .55,
+              child: Column(
+                children: [
+                  ListTile(
+                    title: const Text('搜索历史'),
+                    trailing: TextButton(
+                      onPressed: rows.isEmpty
+                          ? null
+                          : () async {
+                              try {
+                                await _history.clearSearches(scope);
+                                if (ctx.mounted) refresh(() {});
+                              } catch (_) {}
+                            },
+                      child: const Text('清空'),
+                    ),
+                  ),
+                  Expanded(
+                    child: rows.isEmpty
+                        ? const Center(child: Text('暂无搜索历史'))
+                        : ListView.builder(
+                            itemCount: rows.length,
+                            itemBuilder: (_, i) => ListTile(
+                              leading: const Icon(Icons.history),
+                              title: Text(rows[i]),
+                              onTap: () => Navigator.pop(ctx, rows[i]),
+                              trailing: IconButton(
+                                tooltip: '删除搜索记录',
+                                icon: const Icon(Icons.close),
+                                onPressed: () async {
+                                  try {
+                                    await _history.removeSearch(scope, rows[i]);
+                                    if (ctx.mounted) refresh(() {});
+                                  } catch (_) {}
+                                },
+                              ),
+                            ),
+                          ),
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
+      ),
+    );
+    if (mounted && selected != null && _provider.routeScope == scope)
+      await _submitSearch(selected);
+  }
+
+  String _watchTime(int milliseconds) {
+    final seconds = milliseconds ~/ 1000;
+    final min = (seconds ~/ 60).toString().padLeft(2, '0');
+    final sec = (seconds % 60).toString().padLeft(2, '0');
+    return '$min:$sec';
+  }
+
+  Future<void> _showWatchHistory() async {
+    final scope = _provider.routeScope;
+    _searchFocus.unfocus();
+    final selected = await showModalBottomSheet<WebDavWatchRecord>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: StatefulBuilder(
+          builder: (ctx, refresh) {
+            final rows = _history.watches(scope);
+            return SizedBox(
+              height: MediaQuery.sizeOf(ctx).height * .72,
+              child: Column(
+                children: [
+                  ListTile(
+                    title: const Text('观看记录'),
+                    subtitle: const Text('当前影视源 · 本机记录'),
+                    trailing: TextButton(
+                      onPressed: rows.isEmpty
+                          ? null
+                          : () async {
+                              final confirmed = await showDialog<bool>(
+                                context: ctx,
+                                builder: (dialogContext) => AlertDialog(
+                                  title: const Text('清空观看记录？'),
+                                  content: const Text('保留原有播放进度和其他影视源记录。'),
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () =>
+                                          Navigator.pop(dialogContext, false),
+                                      child: const Text('取消'),
+                                    ),
+                                    TextButton(
+                                      onPressed: () =>
+                                          Navigator.pop(dialogContext, true),
+                                      child: const Text('清空'),
+                                    ),
+                                  ],
+                                ),
+                              );
+                              if (confirmed != true || !ctx.mounted) return;
+                              try {
+                                await _history.clearWatches(scope);
+                                if (ctx.mounted) refresh(() {});
+                              } catch (_) {}
+                            },
+                      child: const Text('清空'),
+                    ),
+                  ),
+                  Expanded(
+                    child: rows.isEmpty
+                        ? const Center(child: Text('暂无观看记录'))
+                        : ListView.builder(
+                            itemCount: rows.length,
+                            itemBuilder: (_, i) {
+                              final row = rows[i];
+                              final watched =
+                                  DateTime.fromMillisecondsSinceEpoch(
+                                    row.updatedAt,
+                                  );
+                              final day =
+                                  '${watched.year}-${watched.month.toString().padLeft(2, '0')}-${watched.day.toString().padLeft(2, '0')}';
+                              final clock =
+                                  '${watched.hour.toString().padLeft(2, '0')}:${watched.minute.toString().padLeft(2, '0')}';
+                              return ListTile(
+                                leading: const Icon(Icons.play_circle_outline),
+                                title: Text(
+                                  row.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                                subtitle: Text(
+                                  '${row.episode}\n${_watchTime(row.positionMs)} / ${_watchTime(row.durationMs)} · $day $clock',
+                                ),
+                                isThreeLine: true,
+                                onTap: () => Navigator.pop(ctx, row),
+                                trailing: IconButton(
+                                  tooltip: '删除观看记录',
+                                  icon: const Icon(Icons.close),
+                                  onPressed: () async {
+                                    try {
+                                      await _history.removeWatch(scope, row);
+                                      if (ctx.mounted) refresh(() {});
+                                    } catch (_) {}
+                                  },
+                                ),
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
+      ),
+    );
+    if (!mounted || selected == null || _provider.routeScope != scope) return;
+    // Resolve only the tapped record, by exact opaque IDs against the already
+    // loaded catalog. Never use history as a URL or trigger a new scan.
+    for (final title in _catalog.titles.values) {
+      if (webDavHistoryId(title.key) != selected.titleId) continue;
+      for (final episode in title.episodes) {
+        if (webDavHistoryId(episode.path) == selected.episodeId &&
+            _provider.isAuthorizedMediaPath(episode.path)) {
+          _play(title, episode);
+          return;
+        }
+      }
+      break;
+    }
+    // Manual metadata regrouping can change a title's key, without changing
+    // the media path. Match the exact episode hash only if it is unambiguous.
+    (WebDavTitle, WebDavEpisode)? match;
+    var ambiguous = false;
+    for (final title in _catalog.titles.values) {
+      for (final episode in title.episodes) {
+        if (webDavHistoryId(episode.path) == selected.episodeId &&
+            _provider.isAuthorizedMediaPath(episode.path)) {
+          if (match != null) {
+            ambiguous = true;
+            break;
+          }
+          match = (title, episode);
+        }
+      }
+      if (ambiguous) break;
+    }
+    if (!ambiguous && match != null) {
+      _play(match.$1, match.$2);
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          ambiguous ? '同一文件存在多个影视条目，请从影视墙选择' : '此记录对应的文件已不在当前影视索引中',
+        ),
+      ),
+    );
+  }
+
+  void _play(WebDavTitle t, WebDavEpisode e) {
+    if (!_provider.isAuthorizedMediaPath(e.path)) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('该媒体不在授权目录内')));
+      return;
+    }
+    final request = createWebDavPlaybackRequest(_provider, t, e);
+    if (request == null) return;
+    final callback = widget.onPlaybackRequested;
+    if (callback != null) {
+      callback(request);
+      return;
+    }
+    NavigationService.toPlayback(context, request, autoMatch: false);
+  }
+
+  void _choose(WebDavTitle t) {
+    // Selecting a search result also commits the query, unlike typing.
+    if (_query.trim().isNotEmpty) unawaited(_submitSearch(_query));
+    if (!t.series && t.episodes.length == 1) {
+      _play(t, t.episodes.single);
+      return;
+    }
+    final entries = t.orderedEpisodes;
+    WebDavEpisode? resume;
+    try {
+      final first = entries
+          .where((e) => _provider.isAuthorizedMediaPath(e.path))
+          .firstOrNull;
+      final request = first == null
+          ? null
+          : createWebDavPlaybackRequest(_provider, t, first);
+      final index = request == null
+          ? null
+          : historyRepository.getCanonicalResumeIndex(request);
+      final path = index == null ? null : request?.episodeAt(index)?.lineAt(1);
+      if (path != null)
+        resume = entries.where((e) => e.path == path).firstOrNull;
+    } catch (
+      _
+    ) {} // History may not be initialized in an isolated widget fixture.
+    final continueEpisode = resume;
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.sizeOf(ctx).height * .68,
+          child: Column(
+            children: [
+              ListTile(
+                title: Text(t.title),
+                subtitle: Text('共 ' + entries.length.toString() + ' 集'),
+              ),
+              if (continueEpisode != null)
+                ListTile(
+                  leading: const Icon(Icons.play_arrow_rounded),
+                  title: const Text('继续观看'),
+                  subtitle: Text(
+                    continueEpisode.episode == null
+                        ? continueEpisode.name
+                        : '第 ${continueEpisode.season ?? 1} 季 · 第 ${continueEpisode.episode} 集',
+                  ),
+                  onTap: () {
+                    Navigator.pop(ctx);
+                    _play(t, continueEpisode);
+                  },
+                ),
+              Expanded(
+                child: ListView.builder(
+                  itemCount: entries.length,
+                  itemBuilder: (ctx, i) {
+                    final e = entries[i];
+                    final label = e.episode == null
+                        ? e.name
+                        : '第 ' +
+                              (e.season ?? 1).toString() +
+                              ' 季 · 第 ' +
+                              e.episode.toString() +
+                              ' 集';
+                    return ListTile(
+                      leading: const Icon(Icons.play_circle_outline),
+                      title: Text(label),
+                      subtitle: e.episode == null
+                          ? null
+                          : Text(
+                              e.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                      onTap: () {
+                        Navigator.pop(ctx);
+                        _play(t, e);
+                      },
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  List<WebDavTitle> _cards() {
+    if (_scrolling &&
+        identical(_sortedCatalog, _catalog) &&
+        _sortedFilter == _filter &&
+        _sortedQuery == _query)
+      return _visibleCards;
+    if (identical(_sortedCatalog, _catalog) &&
+        _sortedRevision == _catalog.titleRevision &&
+        _sortedFiles == _catalog.fileCount &&
+        _sortedFilter == _filter &&
+        _sortedQuery == _query)
+      return _visibleCards;
+    _sortedCatalog = _catalog;
+    _sortedRevision = _catalog.titleRevision;
+    _sortedFiles = _catalog.fileCount;
+    _sortedFilter = _filter;
+    _sortedQuery = _query;
+    final query = _query.toLowerCase().trim();
+    _visibleCards = _catalog.sortedTitles
+        .where(
+          (t) =>
+              (_filter == 0 ||
+                  (_filter == 1 && !t.series) ||
+                  (_filter == 2 && t.series)) &&
+              (t.title.toLowerCase().contains(query) ||
+                  (t.metadataTitle?.toLowerCase().contains(query) ?? false)),
+        )
+        .toList(growable: false);
+    return _visibleCards;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cards = _cards();
+    final count =
+        '已扫描 ' +
+        _catalog.scanned.toString() +
+        ' 个目录 · ' +
+        _catalog.titles.length.toString() +
+        ' 部 · ' +
+        _catalog.fileCount.toString() +
+        ' 个视频';
+    final scanning = _running && !_pause;
+    final status = _checkpointFailed
+        ? (_loadFailure ? '旧索引读取失败 · 未删除原数据' : '索引保存失败 · 已读内容保留')
+        : scanning
+        ? '扫描中'
+        : _catalog.pending.isNotEmpty
+        ? '已暂停 · 可继续'
+        : _catalog.errors > 0
+        ? '扫描结束 · 有失败目录'
+        : '扫描完成';
+    final detail =
+        status +
+        (_catalog.errors > 0 ? ' · ${_catalog.errors} 个目录读取失败' : '') +
+        (_catalog.recoveredDiscarded > 0
+            ? ' · 已跳过损坏索引记录 ${_catalog.recoveredDiscarded} 条'
+            : '');
+    final compact = widget.inHome;
+    IconButton action(String tooltip, IconData icon, VoidCallback? callback) =>
+        IconButton(
+          tooltip: tooltip,
+          icon: Icon(icon),
+          iconSize: compact ? 21 : 24,
+          padding: compact ? EdgeInsets.zero : const EdgeInsets.all(8),
+          constraints: compact
+              ? const BoxConstraints.tightFor(width: 44, height: 44)
+              : null,
+          onPressed: callback,
+        );
+    final actions = <Widget>[
+      WebDavDiagnosticButton(compact: compact),
+      action('海报匹配设置', Icons.tune_rounded, _openMetadataSettings),
+      action(
+        '文件夹浏览',
+        Icons.folder_open_rounded,
+        () => NavigationService.push<void>(
+          context,
+          StorageBrowserPage(provider: WebDavStorageProvider(widget.config)),
+        ),
+      ),
+      action(
+        _catalog.errors > 0 ? '重试失败目录' : '检查新增（保留索引）',
+        Icons.refresh_rounded,
+        _running ||
+                _loading ||
+                _checkpointFailed ||
+                _session?.scanFlight != null
+            ? null
+            : () {
+                if (_catalog.errors > 0) {
+                  _catalog.retryFailed();
+                  _continueScan();
+                } else {
+                  _incremental();
+                }
+              },
+      ),
+    ];
+    final theme = Theme.of(context);
+    final search = TextField(
+      focusNode: _searchFocus,
+      controller: _searchController,
+      textInputAction: TextInputAction.search,
+      decoration: InputDecoration(
+        prefixIcon: IconButton(
+          tooltip: '搜索历史',
+          icon: const Icon(Icons.history, size: 21),
+          onPressed: _showSearchHistory,
+        ),
+        prefixIconConstraints: const BoxConstraints(
+          minWidth: 40,
+          minHeight: 40,
+        ),
+        hintText: '搜索影视',
+        isDense: true,
+        contentPadding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+      ),
+      onChanged: (v) => setState(() => _query = v),
+      onSubmitted: _submitSearch,
+    );
+    void showScanDetails() {
+      showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('扫描详情'),
+          content: Text(
+            '$count\n$detail' +
+                (_catalog.pending.isNotEmpty && _atLimit
+                    ? '\n本轮达到分段上限，可继续扫描剩余内容。'
+                    : ''),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('关闭'),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Scaffold(
+      appBar: widget.inHome
+          ? null
+          : AppBar(
+              title: Text(widget.config.name + ' · 影视墙'),
+              actions: actions,
+            ),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : Column(
+              children: [
+                Padding(
+                  key: const ValueKey('webdav-compact-header'),
+                  padding: const EdgeInsets.fromLTRB(12, 0, 8, 0),
+                  child: Column(
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(child: search),
+                          if (compact) ...actions,
+                        ],
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 2),
+                        child: Row(
+                          children: [
+                            for (final pair in [
+                              (0, '全部'),
+                              (1, '电影'),
+                              (2, '剧集'),
+                            ])
+                              Padding(
+                                padding: const EdgeInsets.only(right: 5),
+                                child: ChoiceChip(
+                                  label: Text(pair.$2),
+                                  labelPadding: const EdgeInsets.symmetric(
+                                    horizontal: 4,
+                                  ),
+                                  visualDensity: VisualDensity.compact,
+                                  materialTapTargetSize:
+                                      MaterialTapTargetSize.shrinkWrap,
+                                  showCheckmark: false,
+                                  selected: _filter == pair.$1,
+                                  onSelected: (_) =>
+                                      setState(() => _filter = pair.$1),
+                                ),
+                              ),
+                            const Spacer(),
+                            action(
+                              '观看记录',
+                              Icons.watch_later_outlined,
+                              _showWatchHistory,
+                            ),
+                            Flexible(
+                              flex: 3,
+                              child: Text(
+                                '${_catalog.titles.length} 部影视',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                textAlign: TextAlign.end,
+                                style: theme.textTheme.bodySmall,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: InkWell(
+                              key: const ValueKey('webdav-scan-details'),
+                              onTap: showScanDetails,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 7,
+                                ),
+                                child: Text(
+                                  '$status · ${_catalog.fileCount} 个视频' +
+                                      (_catalog.errors > 0
+                                          ? ' · ${_catalog.errors} 失败'
+                                          : ''),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.bodySmall,
+                                ),
+                              ),
+                            ),
+                          ),
+                          if (_checkpointFailed)
+                            TextButton(
+                              onPressed: _retryIndex,
+                              child: const Text('重试索引'),
+                            )
+                          else if (_running || _catalog.pending.isNotEmpty)
+                            TextButton(
+                              style: TextButton.styleFrom(
+                                minimumSize: const Size(44, 32),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                ),
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                              ),
+                              onPressed: scanning
+                                  ? () => _setPaused(true)
+                                  : (_running ||
+                                        _checkpointFailed ||
+                                        _session?.scanFlight != null)
+                                  ? null
+                                  : _continueScan,
+                              child: Text(
+                                scanning
+                                    ? '暂停'
+                                    : _catalog.scanned == 0
+                                    ? '开始扫描'
+                                    : '继续',
+                              ),
+                            ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+                if (scanning) const LinearProgressIndicator(minHeight: 2),
+                Expanded(
+                  child: cards.isEmpty
+                      ? Center(
+                          child: _loadFailure
+                              ? Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Text('旧索引暂未恢复，原文件未删除。'),
+                                    TextButton(
+                                      onPressed: _retryIndex,
+                                      child: const Text('重试读取旧索引'),
+                                    ),
+                                    if (_session?.store != null)
+                                      TextButton(
+                                        onPressed: _startNewIndex,
+                                        child: const Text('保留旧缓存并新建索引'),
+                                      ),
+                                  ],
+                                )
+                              : Text(
+                                  scanning
+                                      ? '正在扫描，找到内容后会立即显示'
+                                      : '暂无匹配影视，可从文件夹浏览或检查新增',
+                                ),
+                        )
+                      : NotificationListener<ScrollNotification>(
+                          onNotification: (notice) {
+                            if (notice is ScrollStartNotification)
+                              _scrolling = true;
+                            if (notice is ScrollEndNotification) {
+                              _scrolling = false;
+                              _scheduleUiRefresh();
+                            }
+                            return false;
+                          },
+                          child: GridView.builder(
+                            padding: const EdgeInsets.all(12),
+                            gridDelegate:
+                                const SliverGridDelegateWithMaxCrossAxisExtent(
+                                  maxCrossAxisExtent: 170,
+                                  mainAxisSpacing: 14,
+                                  crossAxisSpacing: 10,
+                                  childAspectRatio: .59,
+                                ),
+                            itemCount: cards.length,
+                            itemBuilder: (context, index) {
+                              final t = cards[index];
+                              final theme = Theme.of(context);
+                              final fallback = ColoredBox(
+                                color:
+                                    theme.colorScheme.surfaceContainerHighest,
+                                child: Center(
+                                  child: Padding(
+                                    padding: const EdgeInsets.all(12),
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(
+                                          t.series
+                                              ? Icons.tv_rounded
+                                              : Icons.movie_outlined,
+                                          size: 32,
+                                          color: theme
+                                              .colorScheme
+                                              .onSurfaceVariant,
+                                        ),
+                                        const SizedBox(height: 8),
+                                        Text(
+                                          t.metadataTitle ?? t.title,
+                                          maxLines: 3,
+                                          textAlign: TextAlign.center,
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                        const SizedBox(height: 4),
+                                        const Text(
+                                          '暂无海报',
+                                          style: TextStyle(fontSize: 10),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              );
+                              return InkWell(
+                                key: ValueKey(t.key),
+                                onTap: () => _choose(t),
+                                onLongPress: () => _posterActions(t),
+                                borderRadius: BorderRadius.circular(10),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Expanded(
+                                      child: ClipRRect(
+                                        borderRadius: BorderRadius.circular(9),
+                                        child: SizedBox.expand(
+                                          child: FutureBuilder<Uint8List?>(
+                                            future: _art(t),
+                                            builder: (context, snapshot) {
+                                              final bytes = snapshot.data;
+                                              return bytes == null
+                                                  ? (snapshot.connectionState ==
+                                                                ConnectionState
+                                                                    .waiting &&
+                                                            _onlinePosters
+                                                        ? Stack(
+                                                            fit:
+                                                                StackFit.expand,
+                                                            children: [
+                                                              fallback,
+                                                              const Align(
+                                                                alignment: Alignment
+                                                                    .bottomCenter,
+                                                                child: Padding(
+                                                                  padding:
+                                                                      EdgeInsets.only(
+                                                                        bottom:
+                                                                            6,
+                                                                      ),
+                                                                  child: SizedBox(
+                                                                    width: 16,
+                                                                    height: 16,
+                                                                    child: CircularProgressIndicator(
+                                                                      strokeWidth:
+                                                                          2,
+                                                                    ),
+                                                                  ),
+                                                                ),
+                                                              ),
+                                                            ],
+                                                          )
+                                                        : fallback)
+                                                  : Image.memory(
+                                                      bytes,
+                                                      fit: BoxFit.cover,
+                                                      cacheWidth: 320,
+                                                      errorBuilder: (
+                                                        _,
+                                                        __,
+                                                        ___,
+                                                      ) => fallback,
+                                                    );
+                                            },
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(height: 5),
+                                    Text(
+                                      t.metadataTitle ?? t.title,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    Text(
+                                      [
+                                        if (t.year != null) t.year!,
+                                        t.series
+                                            ? t.episodes.length.toString() +
+                                                  ' 集'
+                                            : '电影',
+                                      ].join(' · '),
+                                      maxLines: 1,
+                                      style: theme.textTheme.bodySmall,
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                ),
+              ],
+            ),
+    );
+  }
+}
+
+class _ArtworkJob {
+  _ArtworkJob(this.title, this.visible);
+  final WebDavTitle title;
+  bool visible;
+  final result = Completer<Uint8List?>();
+}
