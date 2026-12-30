@@ -89,10 +89,11 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
       if (_mode == _Mode.host &&
           next.isGroupOwner &&
           _server == null &&
-          !_starting) {
+          !_starting &&
+          _error == null) {
         unawaited(_startServer());
       }
-    } else if ((_server != null || _client != null || _authenticating) &&
+    } else if ((_server != null || _client != null || _authenticating || _starting) &&
         (!next.groupFormed ||
             next.phase == OfflineP2pPhase.disconnecting ||
             next.phase == OfflineP2pPhase.idle ||
@@ -186,27 +187,43 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
     if (_starting || _server != null || _leaving) return;
     final addr = _state.groupOwnerAddress;
     if (addr == null || !_state.groupFormed || !_state.isGroupOwner) return;
-    setState(() => _starting = true);
+    setState(() {
+      _starting = true;
+      _error = null;
+    });
     final generation = ++_generation;
+    bool current() => mounted &&
+        !_leaving &&
+        generation == _generation &&
+        _mode == _Mode.host &&
+        _state.groupFormed &&
+        _state.isGroupOwner &&
+        _state.groupOwnerAddress == addr;
+    var stage = host.SharedMediaStartStage.identity;
     host.SharedMediaServer? pending;
+    host.SharedMediaTlsIdentity? identity;
     try {
-      final identity = await AndroidSharedMediaTlsIdentity.generate();
+      identity = await AndroidSharedMediaTlsIdentity.generate();
+      stage = host.SharedMediaStartStage.storage;
       final root = await getApplicationDocumentsDirectory();
+      if (!current()) return;
       final candidates = downloadShareCandidates(
         _downloads.tasks,
         isTaskStillOwned: (t) => _downloads.tasks.contains(t),
       );
+      stage = host.SharedMediaStartStage.address;
+      final address = InternetAddress.tryParse(addr);
+      if (address == null) {
+        throw const host.SharedMediaStartException(host.SharedMediaStartStage.address);
+      }
       pending = await host.SharedMediaServer.start(
-        host: InternetAddress(addr),
+        host: address,
         identity: identity,
         root: root,
         candidates: candidates,
+        isCurrent: current,
       );
-      if (!mounted ||
-          _leaving ||
-          generation != _generation ||
-          !_state.groupFormed ||
-          !_state.isGroupOwner) {
+      if (!current()) {
         await pending.stop();
         return;
       }
@@ -216,10 +233,16 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
         _error = null;
       });
       unawaited(_p2p.advertisePairing(pending.pairing.fingerprint.substring(0,32)));
-    } catch (_) {
+    } catch (error) {
       await pending?.stop();
-      if (mounted) setState(() => _error = '启动安全共享失败，请停止后重新连接');
+      if (current()) {
+        final failure = error is host.SharedMediaStartException
+            ? error
+            : host.SharedMediaStartException(stage);
+        setState(() => _error = failure.message);
+      }
     } finally {
+      identity?.discard();
       if (mounted) setState(() => _starting = false);
     }
   }
@@ -452,7 +475,7 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
     if (server == null)
       return Column(
         children: [
-          const Text('正在准备共享'),
+          Text(_error == null ? '正在准备共享' : '共享尚未启动'),
           const SizedBox(height: 12),
           if (!_busy && !_starting)
             OutlinedButton(

@@ -106,6 +106,11 @@ class SharedMediaTlsIdentity {
     );
   }
 
+  void discard() {
+    _used = true;
+    _privateKeyPkcs8.fillRange(0, _privateKeyPkcs8.length, 0);
+  }
+
   SecurityContext consume() {
     if (_used) throw StateError('加密身份已使用');
     _used = true;
@@ -120,6 +125,69 @@ class SharedMediaTlsIdentity {
     } finally {
       _privateKeyPkcs8.fillRange(0, _privateKeyPkcs8.length, 0);
       if (secretPem != null) secretPem.fillRange(0, secretPem.length, 0);
+    }
+  }
+}
+
+/// Startup diagnostics are fixed strings; no server address, file path,
+/// private key or platform exception text is included.
+enum SharedMediaStartStage {
+  address,
+  storage,
+  noFiles,
+  identity,
+  bind,
+  cancelled,
+}
+
+class SharedMediaStartException implements Exception {
+  const SharedMediaStartException(this.stage);
+  final SharedMediaStartStage stage;
+
+  String get message => switch (stage) {
+    SharedMediaStartStage.address => '直连地址尚不可用，请停止共享后重新连接',
+    SharedMediaStartStage.storage => '无法验证本机下载目录，请检查已下载影片',
+    SharedMediaStartStage.noFiles => '没有通过完整性检查的原片，请确认本机缓存中有已完成的影片',
+    SharedMediaStartStage.identity => '无法建立本机加密身份，请重试',
+    SharedMediaStartStage.bind => '无法开启直连加密服务，请停止共享后重新连接',
+    SharedMediaStartStage.cancelled => '共享连接已取消',
+  };
+  @override
+  String toString() => message;
+}
+
+/// Group formation can be reported before the kernel has installed its local
+/// address. Retry only EADDRNOTAVAIL, using the same pinned address and TLS
+/// context. Never fall back to wildcard, loopback, LAN or plaintext.
+Future<T> bindSharedMediaWithRetry<T>(
+  Future<T> Function() bind, {
+  bool Function()? isCurrent,
+  Future<void> Function(Duration)? delay,
+}) async {
+  const waits = [
+    Duration(milliseconds: 200),
+    Duration(milliseconds: 500),
+    Duration(seconds: 1),
+  ];
+  for (var attempt = 0; ; attempt++) {
+    if (isCurrent?.call() == false) {
+      throw const SharedMediaStartException(SharedMediaStartStage.cancelled);
+    }
+    try {
+      return await bind();
+    } on SocketException catch (error) {
+      final code = error.osError?.errorCode;
+      final notReady = code == 99 || code == 49 || code == 10049;
+      if (!notReady || attempt >= waits.length) {
+        throw SharedMediaStartException(notReady
+            ? SharedMediaStartStage.address
+            : SharedMediaStartStage.bind);
+      }
+      await (delay ?? Future<void>.delayed)(waits[attempt]);
+    } on SharedMediaStartException {
+      rethrow;
+    } catch (_) {
+      throw const SharedMediaStartException(SharedMediaStartStage.bind);
     }
   }
 }
@@ -254,6 +322,7 @@ class SharedMediaServer {
     required Iterable<SharedLibraryItem> candidates,
     bool allowLoopbackForTesting = false,
     DownloadBandwidthGovernor? bandwidth,
+    bool Function()? isCurrent,
   }) async {
     if (!isSharedMediaPrivateAddress(
           host,
@@ -261,17 +330,26 @@ class SharedMediaServer {
         ) ||
         port < 0 ||
         port > 65535)
-      throw const FormatException('必须绑定已建立的私有连接地址');
-    final canonicalRoot = paths.normalize(await root.resolveSymbolicLinks());
+      throw const SharedMediaStartException(SharedMediaStartStage.address);
+    late final String canonicalRoot;
     final normalizedRoot = paths.normalize(root.absolute.path);
+    try {
+      canonicalRoot = paths.normalize(await root.resolveSymbolicLinks());
+    } catch (_) {
+      throw const SharedMediaStartException(SharedMediaStartStage.storage);
+    }
     // Android's /data/user/0 may be a trusted system alias for /data/data.
     // Reject a root that itself is a symlink, but tolerate ancestor aliases
     // by mapping app-owned descendant paths into the canonical root.
-    if (await FileSystemEntity.type(normalizedRoot, followLinks: false) !=
-            FileSystemEntityType.directory ||
-        await FileSystemEntity.type(canonicalRoot, followLinks: false) !=
-            FileSystemEntityType.directory) {
-      throw const FormatException('下载目录不安全');
+    try {
+      if (await FileSystemEntity.type(normalizedRoot, followLinks: false) !=
+              FileSystemEntityType.directory ||
+          await FileSystemEntity.type(canonicalRoot, followLinks: false) !=
+              FileSystemEntityType.directory) {
+        throw const SharedMediaStartException(SharedMediaStartStage.storage);
+      }
+    } catch (_) {
+      throw const SharedMediaStartException(SharedMediaStartStage.storage);
     }
     final entries = <String, _Entry>{};
     final seen = <String>{};
@@ -289,16 +367,24 @@ class SharedMediaServer {
         // Invalid/stale records never become remotely visible.
       }
     }
-    if (entries.isEmpty) throw const FormatException('没有可共享的已完成影片');
+    if (entries.isEmpty) {
+      throw const SharedMediaStartException(SharedMediaStartStage.noFiles);
+    }
     final fingerprint = identity.fingerprint;
-    final context = identity.consume();
-    final server = await HttpServer.bindSecure(
-      host,
-      port,
-      context,
-      shared: false,
+    late final SecurityContext context;
+    try {
+      context = identity.consume();
+    } catch (_) {
+      throw const SharedMediaStartException(SharedMediaStartStage.identity);
+    }
+    final server = await bindSharedMediaWithRetry(
+      () => HttpServer.bindSecure(host, port, context, shared: false),
+      isCurrent: isCurrent,
     );
     try {
+      if (isCurrent?.call() == false) {
+        throw const SharedMediaStartException(SharedMediaStartStage.cancelled);
+      }
       server.autoCompress = false;
       server.idleTimeout = const Duration(seconds: 20);
       final session = SharedMediaServer._(
@@ -317,9 +403,10 @@ class SharedMediaServer {
       );
       server.listen(session._accept, onError: (Object _, StackTrace __) {});
       return session;
-    } catch (_) {
+    } catch (error) {
       await server.close(force: true);
-      rethrow;
+      if (error is SharedMediaStartException) rethrow;
+      throw const SharedMediaStartException(SharedMediaStartStage.bind);
     }
   }
 

@@ -146,6 +146,59 @@ void main() {
       File(p.join(root.path, 'test.mp4'))
           .writeAsBytes(List.generate(256, (i) => i));
 
+  Matcher startFailure(SharedMediaStartStage stage) =>
+      isA<SharedMediaStartException>().having((e) => e.stage, 'stage', stage);
+
+  test('retry only address-not-ready, cancel and bound retries', () async {
+    final delays = <Duration>[];
+    var calls = 0;
+    Future<int> recovering() async {
+      calls++;
+      if (calls <= 2) throw const SocketException('private', osError: OSError('private', 99));
+      return 42;
+    }
+    expect(await bindSharedMediaWithRetry(recovering, delay: (d) async {delays.add(d);}), 42);
+    expect(calls, 3);
+    expect(delays, [const Duration(milliseconds: 200), const Duration(milliseconds: 500)]);
+    calls = 0;
+    Future<int> unavailable() async {
+      calls++;
+      throw const SocketException('must not leak', osError: OSError('address', 99));
+    }
+    await expectLater(bindSharedMediaWithRetry(unavailable, delay: (_) async {}),
+        throwsA(startFailure(SharedMediaStartStage.address)));
+    expect(calls, 4);
+    calls = 0;
+    var current = true;
+    await expectLater(bindSharedMediaWithRetry(unavailable, isCurrent: () => current,
+        delay: (_) async {current = false;}),
+        throwsA(startFailure(SharedMediaStartStage.cancelled)));
+    expect(calls, 1);
+    calls = 0;
+    await expectLater(bindSharedMediaWithRetry(() async {
+      calls++;
+      throw const SocketException('must not leak', osError: OSError('permission', 13));
+    }, delay: (_) async {}),
+        throwsA(startFailure(SharedMediaStartStage.bind)));
+    expect(calls, 1);
+  });
+
+  test('real host startup distinguishes empty files, missing directory and TLS identity', () async {
+    final good = await small();
+    await expectLater(start(root, []), throwsA(startFailure(SharedMediaStartStage.noFiles)));
+    await expectLater(start(root, [item(good, size: 999)]), throwsA(startFailure(SharedMediaStartStage.noFiles)));
+    final missing = Directory(p.join(root.path, 'missing'));
+    await expectLater(start(missing, [item(good)]), throwsA(startFailure(SharedMediaStartStage.storage)));
+    final invalidIdentity = SharedMediaTlsIdentity(certificateDer: [1], privateKeyPkcs8: [2]);
+    await expectLater(SharedMediaServer.start(host: InternetAddress.loopbackIPv4,
+      identity: invalidIdentity, root: root, candidates: [item(good)],
+      allowLoopbackForTesting: true), throwsA(startFailure(SharedMediaStartStage.identity)));
+    final first = await start(root, [item(good)]);
+    addTearDown(first.stop);
+    await expectLater(start(root, [item(good)], port: first.pairing.port),
+        throwsA(startFailure(SharedMediaStartStage.bind)));
+  });
+
   test(
     'strict private IPv4, independent ephemeral native JCA TLS identities',
     () async {
@@ -184,7 +237,7 @@ void main() {
           root: root,
           candidates: [item(file)],
         ),
-        throwsFormatException,
+        throwsA(startFailure(SharedMediaStartStage.address)),
       );
     },
   );
