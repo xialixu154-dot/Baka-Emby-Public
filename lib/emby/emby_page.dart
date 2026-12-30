@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:baka/app/navigation.dart';
 import 'package:baka/instance.dart';
 import 'package:baka/playback/domain/playback_request.dart';
+import 'package:baka/pages/media_library/media_facet_sheet.dart';
+import 'package:baka/services/media/media_facets.dart';
 import 'package:baka/services/download/download_manager.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -13,6 +15,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../playback/domain/external_subtitle.dart';
 import 'emby_client.dart';
+import 'emby_facets.dart';
 import 'emby_history.dart';
 import 'emby_playback.dart';
 import 'emby_request_diagnostics.dart';
@@ -36,8 +39,9 @@ Future<void> _copyEmbyDiagnostics(BuildContext context) async {
   ].join('\n');
   await Clipboard.setData(ClipboardData(text: report));
   if (context.mounted) {
-    ScaffoldMessenger.of(context)
-        .showSnackBar(const SnackBar(content: Text('已复制 Emby 诊断')));
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('已复制 Emby 诊断')));
   }
 }
 
@@ -94,8 +98,9 @@ class EmbyPageState extends State<EmbyPage> {
       );
     } catch (_) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('无法打开搜索，请重新连接 Emby。')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('无法打开搜索，请重新连接 Emby。')));
       }
     } finally {
       _searchOpen = false;
@@ -127,8 +132,9 @@ class EmbyPageState extends State<EmbyPage> {
       }
     } catch (_) {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('系统未能保存 Emby 会话。')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('系统未能保存 Emby 会话。')));
       }
     } finally {
       if (mounted) setState(() => _saving = false);
@@ -468,13 +474,87 @@ class _LibraryState extends State<_Library> {
     if (mounted) setState(() => ready = true);
   });
   final _items = <EmbyItem>[];
-  bool _loading = false, _more = false, _opening = false;
+  bool _loading = false,
+      _more = false,
+      _opening = false,
+      _seriesRouteOpen = false;
   String? _error;
   int? _errorStatus;
   String? _searchTerm;
   int _generation = 0;
   int _nextStart = 0;
   final _query = TextEditingController();
+  String _kind = 'all';
+  MediaFacetFilter _facets = const MediaFacetFilter();
+  bool get _canFilter => widget.inHome || widget.searchMode;
+  bool get _filterActive => _canFilter && (_kind != 'all' || _facets.active);
+  List<EmbyItem> get _visibleItems => !_filterActive
+      ? _items
+      : _items
+            .where(
+              (row) =>
+                  (_kind == 'all' || row.type == _kind) &&
+                  (!_facets.active || _facets.matches(embyFacets(row.raw))),
+            )
+            .toList(growable: false);
+
+  Future<void> _selectFacets() async {
+    final all = _items.map((row) => embyFacets(row.raw)).toList();
+    final countries = {for (final f in all) ...f.countryCodes}.toList()..sort();
+    final genres = {for (final f in all) ...f.genres}.toList()..sort();
+    final decades = {
+      for (final f in all)
+        if (f.decade != null) f.decade!,
+    }.toList()..sort((a, b) => b.compareTo(a));
+    final selected = await showModalBottomSheet<MediaFacetFilter>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => MediaFacetSheet(
+        initial: _facets,
+        countries: countries,
+        genres: genres,
+        decades: decades,
+      ),
+    );
+    if (mounted && selected != null) setState(() => _facets = selected);
+  }
+
+  Widget _filterBar(int count) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 12),
+    child: Row(
+      children: [
+        DropdownButton<String>(
+          value: _kind,
+          isDense: true,
+          items: const [
+            DropdownMenuItem(value: 'all', child: Text('全部')),
+            DropdownMenuItem(value: 'Movie', child: Text('电影')),
+            DropdownMenuItem(value: 'Series', child: Text('剧集')),
+          ],
+          onChanged: (value) {
+            if (value != null) setState(() => _kind = value);
+          },
+        ),
+        const SizedBox(width: 6),
+        TextButton.icon(
+          onPressed: _selectFacets,
+          icon: const Icon(Icons.tune, size: 18),
+          label: Text(_facets.active ? '筛选中' : '分类筛选'),
+        ),
+        Expanded(
+          child: Text(
+            _filterActive
+                ? '$count/${_items.length} 已加载'
+                : '${_items.length} 已加载',
+            textAlign: TextAlign.end,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+      ],
+    ),
+  );
 
   @override
   void initState() {
@@ -573,6 +653,27 @@ class _LibraryState extends State<_Library> {
     }
   }
 
+  void _acceptOpenedMetadata(EmbyItem opened, EmbyItem detail) {
+    if (!mounted || opened.id != detail.id || opened.type != detail.type)
+      return;
+    final index = _items.indexWhere(
+      (item) => item.id == opened.id && item.type == opened.type,
+    );
+    if (index < 0 || !identical(_items[index], opened)) return;
+    final keys = [
+      'Genres',
+      'ProductionLocations',
+      'ProductionYear',
+      'Overview',
+    ];
+    final fields = <String, Object?>{
+      for (final key in keys)
+        if (detail.raw[key] != null) key: detail.raw[key],
+    };
+    if (fields.isEmpty) return;
+    setState(() => _items[index] = EmbyItem({..._items[index].raw, ...fields}));
+  }
+
   void _notice(String info) {
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(info)));
@@ -612,6 +713,19 @@ class _LibraryState extends State<_Library> {
   Future<void> _open(EmbyItem item, {bool? direct}) async {
     if (_opening) return;
     if (item.folder) {
+      if (item.type == 'Series') {
+        if (_seriesRouteOpen) return;
+        _seriesRouteOpen = true;
+        try {
+          await NavigationService.push<void>(
+            context,
+            _SeriesDetail(item, this),
+          );
+        } finally {
+          _seriesRouteOpen = false;
+        }
+        return;
+      }
       await NavigationService.push<void>(
         context,
         _Library(
@@ -999,7 +1113,8 @@ class _LibraryState extends State<_Library> {
   }
 
   bool _onCatalogScroll(ScrollNotification notification) {
-    if (notification.depth == 0 &&
+    if (!_filterActive &&
+        notification.depth == 0 &&
         notification.metrics.axis == Axis.vertical &&
         notification is ScrollUpdateNotification &&
         notification.metrics.extentAfter < 400 &&
@@ -1009,7 +1124,12 @@ class _LibraryState extends State<_Library> {
         !_opening &&
         _error == null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _more && !_loading && !_opening && _error == null)
+        if (mounted &&
+            !_filterActive &&
+            _more &&
+            !_loading &&
+            !_opening &&
+            _error == null)
           _load(more: true);
       });
     }
@@ -1073,134 +1193,169 @@ class _LibraryState extends State<_Library> {
     );
   }
 
-  Widget _content() => Column(
-    children: [
-      if (widget.parent case final parent?
-          when parent.type == 'Season' || parent.type == 'Series')
-        cover(parent),
-      if (widget.inHome && ready && _error == null && _items.isNotEmpty)
-        _continueWatching(),
-      if (_opening || (_loading && _items.isNotEmpty))
-        const LinearProgressIndicator(),
-      if (_error case final error?)
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-          child: Column(
-            children: [
-              Text(
-                _errorStatus == null ? error : 'HTTP $_errorStatus · $error',
-                textAlign: TextAlign.center,
-              ),
-              if (_errorStatus == 403)
-                const Text(
-                  '服务器拒绝了请求，不能仅凭此判断账号被封。',
+  Widget _content() {
+    final visible = _visibleItems;
+    return Column(
+      children: [
+        if (_canFilter && _items.isNotEmpty) _filterBar(visible.length),
+        if (widget.parent case final parent?
+            when parent.type == 'Season' || parent.type == 'Series')
+          cover(parent),
+        if (widget.inHome &&
+            !_filterActive &&
+            ready &&
+            _error == null &&
+            _items.isNotEmpty)
+          _continueWatching(),
+        if (_opening || (_loading && _items.isNotEmpty))
+          const LinearProgressIndicator(),
+        if (_error case final error?)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            child: Column(
+              children: [
+                Text(
+                  _errorStatus == null ? error : 'HTTP $_errorStatus · $error',
                   textAlign: TextAlign.center,
                 ),
-              Wrap(
-                alignment: WrapAlignment.center,
-                children: [
-                  TextButton(onPressed: () => _load(), child: const Text('重试')),
-                  if (widget.onRelogin != null &&
-                      (_errorStatus == 401 || _errorStatus == 403))
-                    TextButton(
-                      onPressed: () {
-                        widget.onRelogin!();
-                      },
-                      child: const Text('重新登录'),
-                    ),
-                  TextButton(
-                    onPressed: () => _copyEmbyDiagnostics(context),
-                    child: const Text('复制诊断'),
+                if (_errorStatus == 403)
+                  const Text(
+                    '服务器拒绝了请求，不能仅凭此判断账号被封。',
+                    textAlign: TextAlign.center,
                   ),
-                ],
-              ),
-            ],
+                Wrap(
+                  alignment: WrapAlignment.center,
+                  children: [
+                    TextButton(
+                      onPressed: () => _load(),
+                      child: const Text('重试'),
+                    ),
+                    if (widget.onRelogin != null &&
+                        (_errorStatus == 401 || _errorStatus == 403))
+                      TextButton(
+                        onPressed: () {
+                          widget.onRelogin!();
+                        },
+                        child: const Text('重新登录'),
+                      ),
+                    TextButton(
+                      onPressed: () => _copyEmbyDiagnostics(context),
+                      child: const Text('复制诊断'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        Expanded(
+          child: NotificationListener<ScrollNotification>(
+            onNotification: _onCatalogScroll,
+            child: _items.isEmpty
+                ? Center(
+                    child: _loading
+                        ? const CircularProgressIndicator()
+                        : Text(
+                            widget.searchMode
+                                ? (_error != null
+                                      ? '无法搜索片库'
+                                      : _searchTerm == null
+                                      ? '输入电影或剧集名称'
+                                      : '没有找到匹配的影片')
+                                : (_error == null ? '这个片库没有媒体' : '无法载入片库'),
+                          ),
+                  )
+                : _filterActive && visible.isEmpty
+                ? Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Text('已加载的影片中暂无匹配项'),
+                        if (_more)
+                          TextButton(
+                            onPressed: _loading
+                                ? null
+                                : () => _load(more: true),
+                            child: const Text('加载更多'),
+                          ),
+                        TextButton(
+                          onPressed: () => setState(() {
+                            _facets = const MediaFacetFilter();
+                            _kind = 'all';
+                          }),
+                          child: const Text('重置筛选'),
+                        ),
+                      ],
+                    ),
+                  )
+                : _items.any((i) => i.type == 'Episode')
+                ? episodes()
+                : GridView.builder(
+                    padding: const EdgeInsets.all(12),
+                    gridDelegate:
+                        const SliverGridDelegateWithMaxCrossAxisExtent(
+                          maxCrossAxisExtent: 148,
+                          childAspectRatio: .62,
+                          mainAxisSpacing: 8,
+                          crossAxisSpacing: 8,
+                        ),
+                    itemCount: visible.length + (_more ? 1 : 0),
+                    itemBuilder: (_, i) {
+                      if (i == visible.length) {
+                        return Center(
+                          child: TextButton(
+                            onPressed: _loading || _opening
+                                ? null
+                                : () => _load(more: true),
+                            child: const Text('加载更多'),
+                          ),
+                        );
+                      }
+                      final row = visible[i];
+                      return Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          _Poster(
+                            key: ValueKey((
+                              row.id,
+                              row.raw['ImageTags']?['Primary'],
+                            )),
+                            item: row,
+                            load: () => _client.poster(widget.account, row),
+                            open: _opening ? null : () => _open(row),
+                          ),
+                          if (!row.folder)
+                            Positioned(
+                              top: 0,
+                              right: 0,
+                              child: IconButton.filledTonal(
+                                tooltip: '下载',
+                                icon: const Icon(Icons.download_rounded),
+                                onPressed: () async {
+                                  final added = await downloads.enqueueEmby(
+                                    widget.account,
+                                    row,
+                                  );
+                                  if (mounted) {
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(
+                                        content: Text(
+                                          added ? '已加入下载列表' : '下载列表已有此影片',
+                                        ),
+                                      ),
+                                    );
+                                  }
+                                },
+                              ),
+                            ),
+                        ],
+                      );
+                    },
+                  ),
           ),
         ),
-      Expanded(
-        child: NotificationListener<ScrollNotification>(
-          onNotification: _onCatalogScroll,
-          child: _items.isEmpty
-              ? Center(
-                  child: _loading
-                      ? const CircularProgressIndicator()
-                      : Text(
-                          widget.searchMode
-                              ? (_error != null
-                                    ? '无法搜索片库'
-                                    : _searchTerm == null
-                                    ? '输入电影或剧集名称'
-                                    : '没有找到匹配的影片')
-                              : (_error == null ? '这个片库没有媒体' : '无法载入片库'),
-                        ),
-                )
-              : _items.any((i) => i.type == 'Episode')
-              ? episodes()
-              : GridView.builder(
-                  padding: const EdgeInsets.all(12),
-                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                    maxCrossAxisExtent: 148,
-                    childAspectRatio: .62,
-                    mainAxisSpacing: 8,
-                    crossAxisSpacing: 8,
-                  ),
-                  itemCount: _items.length + (_more ? 1 : 0),
-                  itemBuilder: (_, i) {
-                    if (i == _items.length) {
-                      return Center(
-                        child: TextButton(
-                          onPressed: _loading || _opening
-                              ? null
-                              : () => _load(more: true),
-                          child: const Text('加载更多'),
-                        ),
-                      );
-                    }
-                    final row = _items[i];
-                    return Stack(
-                      fit: StackFit.expand,
-                      children: [
-                        _Poster(
-                          key: ValueKey((
-                            row.id,
-                            row.raw['ImageTags']?['Primary'],
-                          )),
-                          item: row,
-                          load: () => _client.poster(widget.account, row),
-                          open: _opening ? null : () => _open(row),
-                        ),
-                        if (!row.folder)
-                          Positioned(
-                            top: 0,
-                            right: 0,
-                            child: IconButton.filledTonal(
-                              tooltip: '下载',
-                              icon: const Icon(Icons.download_rounded),
-                              onPressed: () async {
-                                final added = await downloads.enqueueEmby(
-                                  widget.account,
-                                  row,
-                                );
-                                if (mounted) {
-                                  ScaffoldMessenger.of(context).showSnackBar(
-                                    SnackBar(
-                                      content: Text(
-                                        added ? '已加入下载列表' : '下载列表已有此影片',
-                                      ),
-                                    ),
-                                  );
-                                }
-                              },
-                            ),
-                          ),
-                      ],
-                    );
-                  },
-                ),
-        ),
-      ),
-    ],
-  );
+      ],
+    );
+  }
 }
 
 class _Poster extends StatefulWidget {

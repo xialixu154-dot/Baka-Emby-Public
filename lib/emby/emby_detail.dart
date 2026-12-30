@@ -26,6 +26,43 @@ class _DetailState extends State<_Detail> {
   EmbySource get source => choice.source;
   EmbyItem get item => widget.item;
   bool busy = false;
+  late final Future<EmbyItem> _metadata = _readMetadata();
+  Future<EmbyItem> _readMetadata() async {
+    if (item.overview != null && item.productionYear != null) return item;
+    try {
+      final detail = await widget.library._client.itemDetails(
+        widget.library.widget.account,
+        item,
+      );
+      widget.library._acceptOpenedMetadata(item, detail);
+      return detail;
+    } catch (_) {
+      return item;
+    }
+  }
+
+  Future<void> _download() async {
+    if (busy) return;
+    setState(() => busy = true);
+    try {
+      final added = await downloads.enqueueEmby(
+        widget.library.widget.account,
+        item,
+      );
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(added ? '已加入下载列表' : '下载列表已有此影片')),
+        );
+    } catch (_) {
+      if (mounted)
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('无法加入下载列表，请重试')));
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
   int get resume => widget.library.history.resumeFor(item, source);
   String version(EmbySource s) =>
       widget.sources.where((v) => v.label == s.label).length > 1
@@ -151,7 +188,47 @@ class _DetailState extends State<_Detail> {
         child: ListView(
           padding: const EdgeInsets.all(16),
           children: [
-            widget.library.cover(item),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                widget.library.cover(item),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: FutureBuilder<EmbyItem>(
+                    future: _metadata,
+                    initialData: item,
+                    builder: (_, snapshot) {
+                      final info = snapshot.data ?? item;
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            item.title,
+                            style: Theme.of(context).textTheme.titleLarge,
+                          ),
+                          if (info.productionYear != null)
+                            Text(info.productionYear!),
+                          if (info.overview != null) ...[
+                            const SizedBox(height: 8),
+                            Text(
+                              info.overview!,
+                              maxLines: 8,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ],
+                        ],
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            OutlinedButton.icon(
+              onPressed: busy ? null : _download,
+              icon: const Icon(Icons.download_outlined),
+              label: const Text('下载'),
+            ),
             row('版本', version(source), () async {
               final i = await pick(
                 '版本',
@@ -185,6 +262,305 @@ class _DetailState extends State<_Detail> {
             ],
           ],
         ),
+      ),
+    );
+  }
+}
+
+/// A series opens a compact details page, then explicitly requests the
+/// authorized seasons/episodes when the viewer wants to choose.
+class _SeriesDetail extends StatefulWidget {
+  const _SeriesDetail(this.item, this.library);
+  final EmbyItem item;
+  final _LibraryState library;
+  @override
+  State<_SeriesDetail> createState() => _SeriesDetailState();
+}
+
+class _SeriesDetailState extends State<_SeriesDetail> {
+  EmbyItem? selected;
+  bool busy = false;
+  late final Future<EmbyItem> metadata = _metadata();
+  Future<EmbyItem> _metadata() async {
+    if (widget.item.overview != null && widget.item.productionYear != null)
+      return widget.item;
+    try {
+      final detail = await widget.library._client.itemDetails(
+        widget.library.widget.account,
+        widget.item,
+      );
+      widget.library._acceptOpenedMetadata(widget.item, detail);
+      return detail;
+    } catch (_) {
+      return widget.item;
+    }
+  }
+
+  Future<void> choose() async {
+    final item = await showModalBottomSheet<EmbyItem>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => _EmbyEpisodeSheet(widget.item, widget.library),
+    );
+    if (mounted && item != null) setState(() => selected = item);
+  }
+
+  Future<void> play() async {
+    final item = selected;
+    if (item == null || busy) return;
+    setState(() => busy = true);
+    try {
+      await widget.library._open(item, direct: true);
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> download() async {
+    final item = selected;
+    if (item == null || busy) return;
+    setState(() => busy = true);
+    try {
+      final added = await downloads.enqueueEmby(
+        widget.library.widget.account,
+        item,
+      );
+      if (mounted)
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(added ? '已加入下载列表' : '下载列表已有此影片')),
+        );
+    } catch (_) {
+      if (mounted)
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('无法加入下载列表，请重试')));
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final resume = selected == null || !widget.library.ready
+        ? null
+        : widget.library.history.get(selected!.id);
+    final canResume =
+        resume != null &&
+        resume['done'] != true &&
+        (resume['position'] is int && (resume['position'] as int) > 0);
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.item.title)),
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                widget.library.cover(widget.item),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: FutureBuilder<EmbyItem>(
+                    future: metadata,
+                    initialData: widget.item,
+                    builder: (context, snapshot) {
+                      final info = snapshot.data ?? widget.item;
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            widget.item.title,
+                            style: Theme.of(context).textTheme.titleLarge,
+                          ),
+                          Text(
+                            [
+                              if (info.productionYear != null)
+                                info.productionYear!,
+                              '剧集',
+                            ].join(' · '),
+                          ),
+                          if (info.overview != null) ...[
+                            const SizedBox(height: 8),
+                            Text(info.overview!),
+                          ],
+                        ],
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            if (selected != null) Text(selected!.label),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                FilledButton.icon(
+                  onPressed: busy ? null : choose,
+                  icon: const Icon(Icons.list),
+                  label: const Text('选集'),
+                ),
+                if (selected != null) ...[
+                  OutlinedButton.icon(
+                    onPressed: busy ? null : play,
+                    icon: const Icon(Icons.play_arrow),
+                    label: Text(canResume ? '继续观看' : '播放'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: busy ? null : download,
+                    icon: const Icon(Icons.download_outlined),
+                    label: const Text('下载'),
+                  ),
+                ],
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _EmbyEpisodeSheet extends StatefulWidget {
+  const _EmbyEpisodeSheet(this.series, this.library);
+  final EmbyItem series;
+  final _LibraryState library;
+  @override
+  State<_EmbyEpisodeSheet> createState() => _EmbyEpisodeSheetState();
+}
+
+class _EmbyEpisodeSheetState extends State<_EmbyEpisodeSheet> {
+  late EmbyItem _parent = widget.series;
+  final _items = <EmbyItem>[];
+  bool busy = false, more = false;
+  int _generation = 0, _offset = 0;
+  String? error;
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load({bool append = false}) async {
+    if (busy && append) return;
+    final generation = ++_generation;
+    final start = append ? _offset : 0;
+    setState(() {
+      busy = true;
+      error = null;
+      if (!append) {
+        _items.clear();
+        _offset = 0;
+        more = false;
+      }
+    });
+    try {
+      final rows = await widget.library._client.library(
+        widget.library.widget.account,
+        parent: _parent.id,
+        start: start,
+      );
+      if (!mounted || generation != _generation) return;
+      final children = rows
+          .where(
+            (i) =>
+                i.id.isNotEmpty && const {'Season', 'Episode'}.contains(i.type),
+          )
+          .where(
+            (i) =>
+                i.raw['SeriesId'] == null ||
+                i.raw['SeriesId'] == widget.series.id,
+          )
+          .map((i) => EmbyHistory.withSeriesParent(i, _parent))
+          .toList();
+      final seen = _items.map((i) => i.id).toSet();
+      final additions = children.where((i) => seen.add(i.id)).toList();
+      setState(() {
+        _items.addAll(additions);
+        _items.sort(EmbyItem.compare);
+        _offset = start + rows.length;
+        more = rows.length == 50 && additions.isNotEmpty;
+      });
+    } on EmbyError catch (e) {
+      if (mounted && generation == _generation)
+        setState(() => error = e.message);
+    } catch (_) {
+      if (mounted && generation == _generation)
+        setState(() => error = '无法读取剧集，请重试');
+    } finally {
+      if (mounted && generation == _generation) setState(() => busy = false);
+    }
+  }
+
+  void _switch(EmbyItem next) {
+    setState(() => _parent = next);
+    _load();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final resume = widget.library.ready
+        ? widget.library.history.resumeEpisode(_items)
+        : null;
+    return SizedBox(
+      height: MediaQuery.sizeOf(context).height * .7,
+      child: Column(
+        children: [
+          ListTile(
+            leading: _parent.id == widget.series.id
+                ? null
+                : IconButton(
+                    icon: const Icon(Icons.arrow_back),
+                    onPressed: () => _switch(widget.series),
+                  ),
+            title: Text(
+              _parent.id == widget.series.id ? '选择季 / 集' : _parent.title,
+            ),
+          ),
+          if (resume != null)
+            ListTile(
+              title: Text('继续观看 · ${resume.label}'),
+              leading: const Icon(Icons.history),
+              onTap: () => Navigator.pop(context, resume),
+            ),
+          if (error != null)
+            ListTile(
+              title: Text(error!),
+              trailing: TextButton(
+                onPressed: busy ? null : () => _load(),
+                child: const Text('重试'),
+              ),
+            ),
+          if (busy && _items.isEmpty) const LinearProgressIndicator(),
+          Expanded(
+            child: ListView.builder(
+              itemCount: _items.length + (more ? 1 : 0),
+              itemBuilder: (ctx, i) {
+                if (i == _items.length)
+                  return TextButton(
+                    onPressed: busy ? null : () => _load(append: true),
+                    child: const Text('加载更多'),
+                  );
+                final item = _items[i];
+                return ListTile(
+                  title: Text(item.label),
+                  trailing: item.folder
+                      ? const Icon(Icons.chevron_right)
+                      : null,
+                  onTap: busy
+                      ? null
+                      : () => item.type == 'Season'
+                            ? _switch(item)
+                            : Navigator.pop(context, item),
+                );
+              },
+            ),
+          ),
+          if (_items.isEmpty && !busy && error == null)
+            const Padding(padding: EdgeInsets.all(8), child: Text('暂无可用剧集')),
+        ],
       ),
     );
   }

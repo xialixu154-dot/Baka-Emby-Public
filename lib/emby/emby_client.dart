@@ -79,6 +79,23 @@ class EmbyItem {
       image = (data['ImageTags'] as Map?)?.containsKey('Primary') ?? false;
   final Map raw;
   String? get type => raw['Type'];
+  String? get overview {
+    final v = raw['Overview'];
+    if (v is! String || v.trim().isEmpty) return null;
+    final text = v.trim();
+    return text.length > 4000 ? text.substring(0, 4000) : text;
+  }
+
+  String? get productionYear {
+    final n = raw['ProductionYear'];
+    final y = n is int
+        ? n
+        : n is String
+        ? int.tryParse(n)
+        : null;
+    return y != null && y >= 1800 && y <= 2200 ? y.toString() : null;
+  }
+
   int? get season =>
       type == 'Season' ? raw['IndexNumber'] : raw['ParentIndexNumber'];
   int? get episode => type == 'Episode' ? raw['IndexNumber'] : null;
@@ -434,7 +451,7 @@ class EmbyClient {
               'ParentId': folder,
               'IncludeItemTypes': 'Movie,Series',
               'EnableUserData': 'true',
-              'Fields': 'ProviderIds',
+              'Fields': EmbySdkContract.homeCatalogFields,
               'Recursive': 'true',
               if (searchTerm != null)
                 'SearchTerm': searchTerm
@@ -528,6 +545,22 @@ class EmbyClient {
       account: account,
       data: payload,
     );
+  }
+
+  /// Pinned official UserLibraryServiceApi getUsersByUseridItemsById.
+  /// Read only the already authorized, explicitly opened item, not a catalog.
+  Future<EmbyItem> itemDetails(EmbyAccount account, EmbyItem item) async {
+    if (account.server != server || account.device != device || item.id.isEmpty)
+      throw const EmbyError('影片会话已切换。');
+    final result = await _json(
+      endpoint(EmbySdkContract.itemDetails(account.user, item.id)),
+      account: account,
+    );
+    final details = EmbyItem(result);
+    if (details.id != item.id ||
+        (item.type != null && details.type != item.type))
+      throw const EmbyError('影片信息与当前条目不一致。');
+    return details;
   }
 
   Future<List<EmbySource>> sources(EmbyAccount account, EmbyItem item) async {
@@ -714,8 +747,9 @@ class EmbyClient {
           (res.statusCode == 200 ||
               res.statusCode == 416 ||
               res.statusCode == 206)) {
-        final range = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$')
-            .firstMatch(res.headers.value('content-range') ?? '');
+        final range = RegExp(
+          r'^bytes (\d+)-(\d+)/(\d+)$',
+        ).firstMatch(res.headers.value('content-range') ?? '');
         final from = int.tryParse(range?[1] ?? '');
         final to = int.tryParse(range?[2] ?? '');
         final size = int.tryParse(range?[3] ?? '');

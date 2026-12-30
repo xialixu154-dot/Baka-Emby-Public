@@ -12,6 +12,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 class _FixtureClient extends EmbyClient {
   _FixtureClient(super.server, super.device);
   @override
+  Future<EmbyItem> itemDetails(EmbyAccount account, EmbyItem item) async =>
+      EmbyItem({...item.raw, 'Overview': '授权影片简介', 'ProductionYear': 2024});
+  @override
   Future<List<EmbySource>> sources(EmbyAccount account, EmbyItem item) async =>
       [
         for (final n in [1, 2])
@@ -79,8 +82,163 @@ class _FixtureClient extends EmbyClient {
   }
 }
 
+class _SeriesFixtureClient extends _FixtureClient {
+  _SeriesFixtureClient(super.server, super.device);
+  static int childCalls = 0;
+  @override
+  Future<List<EmbyItem>> homeCatalog(
+    EmbyAccount account, {
+    int start = 0,
+    String? searchTerm,
+  }) async => [
+    EmbyItem({'Id': 'series-1', 'Name': '测试剧集', 'Type': 'Series'}),
+  ];
+  @override
+  Future<List<EmbyItem>> library(
+    EmbyAccount account, {
+    String? parent,
+    int start = 0,
+  }) async {
+    childCalls++;
+    if (parent == 'series-1')
+      return [
+        EmbyItem({
+          'Id': 'season-1',
+          'Name': '第一季',
+          'Type': 'Season',
+          'SeriesId': 'series-1',
+          'IndexNumber': 1,
+        }),
+      ];
+    if (parent == 'season-1')
+      return [
+        EmbyItem({
+          'Id': 'ep-1',
+          'Name': '测试第一集',
+          'Type': 'Episode',
+          'SeriesId': 'series-1',
+          'ParentIndexNumber': 1,
+          'IndexNumber': 1,
+        }),
+      ];
+    return [];
+  }
+}
+
+class _FacetFixtureClient extends _FixtureClient {
+  _FacetFixtureClient(super.server, super.device);
+  static int calls = 0;
+  @override
+  Future<List<EmbyItem>> homeCatalog(
+    EmbyAccount account, {
+    int start = 0,
+    String? searchTerm,
+  }) async {
+    calls++;
+    return [
+      EmbyItem({
+        'Id': 'doc',
+        'Name': '测试纪录片',
+        'Type': 'Series',
+        'Genres': ['Documentary'],
+        'ProductionLocations': ['Japan'],
+        'ProductionYear': 2024,
+      }),
+      EmbyItem({
+        'Id': 'film',
+        'Name': '测试普通电影',
+        'Type': 'Movie',
+        'Genres': ['Drama'],
+        'ProductionLocations': ['United States'],
+        'ProductionYear': 1999,
+      }),
+    ];
+  }
+}
+
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
+  testWidgets(
+    'Emby filter uses only loaded pages and does not trigger network pagination',
+    (tester) async {
+      _FacetFixtureClient.calls = 0;
+      FlutterSecureStorage.setMockInitialValues({
+        'emby.accounts.v1': jsonEncode([
+          EmbyAccount(
+            Uri.parse('https://fixture.test'),
+            'uid',
+            'name',
+            'token',
+            'device',
+          ).toJson(),
+        ]),
+      });
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: EmbyPage(
+              inHome: true,
+              clientFactory: _FacetFixtureClient.new,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('测试纪录片'), findsOneWidget);
+      expect(find.text('测试普通电影'), findsOneWidget);
+      await tester.tap(find.text('分类筛选'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilterChip, '纪录片'));
+      await tester.tap(find.text('应用筛选'));
+      await tester.pumpAndSettle();
+      expect(find.text('测试纪录片'), findsOneWidget);
+      expect(find.text('测试普通电影'), findsNothing);
+      expect(_FacetFixtureClient.calls, 1);
+    },
+  );
+  testWidgets(
+    'series poster opens compact detail first and season/episode selection is explicit',
+    (tester) async {
+      _SeriesFixtureClient.childCalls = 0;
+      FlutterSecureStorage.setMockInitialValues({
+        'emby.accounts.v1': jsonEncode([
+          EmbyAccount(
+            Uri.parse('https://fixture.test'),
+            'uid',
+            'name',
+            'token',
+            'device',
+          ).toJson(),
+        ]),
+      });
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: EmbyPage(
+              inHome: true,
+              clientFactory: _SeriesFixtureClient.new,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('测试剧集').first);
+      await tester.pumpAndSettle();
+      expect(find.text('授权影片简介'), findsOneWidget);
+      expect(find.text('选集'), findsOneWidget);
+      expect(_SeriesFixtureClient.childCalls, 0);
+      await tester.tap(find.text('选集'));
+      await tester.pumpAndSettle();
+      expect(_SeriesFixtureClient.childCalls, 1);
+      await tester.tap(find.text('第一季'));
+      await tester.pumpAndSettle();
+      expect(_SeriesFixtureClient.childCalls, 2);
+      await tester.tap(find.textContaining('测试第一集'));
+      await tester.pumpAndSettle();
+      expect(find.text('下载'), findsOneWidget);
+      expect(find.text('播放'), findsOneWidget);
+    },
+  );
   testWidgets(
     'changing version rebuilds audio and subtitle options without recording a view',
     (tester) async {

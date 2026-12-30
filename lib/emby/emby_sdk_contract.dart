@@ -3,6 +3,13 @@
 /// Retain the app's audited Dart HTTPS transport rather than bundling the
 /// SDK's legacy OkHttp 2.x runtime. CI checks the pinned source contract.
 abstract final class EmbySdkContract {
+  static List<String> itemDetails(String userId, String id) => [
+    'Users',
+    userId,
+    'Items',
+    id,
+  ];
+  static const homeCatalogFields = 'ProviderIds,Genres';
   static const authenticateByName = ['Users', 'AuthenticateByName'];
   static List<String> userViews(String userId) => ['Users', userId, 'Views'];
   // The generated SDK declares IncludeExternalContent required. The app
