@@ -1504,7 +1504,7 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
                                   hintText: '输入片名',
                                   prefixIcon: Icon(Icons.search),
                                 ),
-                                onSubmitted: (term) => Navigator.pop(ctx, term),
+                                onFieldSubmitted: (term) => Navigator.pop(ctx, term),
                               ),
                             ),
                             TextButton(
