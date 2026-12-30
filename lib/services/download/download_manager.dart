@@ -630,7 +630,14 @@ class DownloadService {
     bool Function(DownloadTask) matches, {
     bool deleteFiles = true,
   }) {
-    if (_closed) return;
+    _removeMatching(matches, deleteFiles: deleteFiles);
+  }
+
+  Future<void>? _removeMatching(
+    bool Function(DownloadTask) matches, {
+    required bool deleteFiles,
+  }) {
+    if (_closed) return null;
     final keys = <int>[];
     _items.removeWhere((task) {
       if (!matches(task)) return false;
@@ -644,20 +651,83 @@ class DownloadService {
       } else {
         if (deleteFiles) {
           _fileCleanup =
-              _fileCleanup?.then((_) => _deleteTaskFiles(task)) ??
-              _deleteTaskFiles(task);
+              _fileCleanup?.then((_) async {
+                await _deleteTaskFiles(task);
+              }) ??
+              _deleteTaskFiles(task).then<void>((_) {});
         }
         task.dispose();
       }
       return true;
     });
-    if (keys.isNotEmpty) _publish(AppStorage.downloadTasksBox.deleteAll(keys));
+    if (keys.isEmpty) return null;
+    final write = AppStorage.downloadTasksBox.deleteAll(keys);
+    _publish(write);
+    return write;
   }
 
-  Future<void> _deleteTaskFiles(DownloadTask task) async {
+  Future<({int deleted, int failed})> deleteCompletedTasks(
+    Iterable<DownloadTask> selected,
+  ) async {
+    // Exact task identities, not a broad predicate or a second live selection.
+    final chosen = selected.toSet();
+    final operation = (_fileCleanup ?? Future<void>.value()).then((_) async {
+      var deleted = 0, failed = 0;
+      for (final task in chosen) {
+        if (_closed ||
+            !_items.contains(task) ||
+            task.status != DownloadStatus.completed) {
+          failed++;
+          continue;
+        }
+        // Old records can point at the same path. Never remove media still
+        // referenced by an unselected record (including an HLS directory).
+        final paths = _taskFileEntities(
+          task,
+        ).map((e) => _paths.normalize(e.absolute.path)).toList();
+        final shared = _items.any(
+          (other) =>
+              !identical(other, task) &&
+              (!chosen.contains(other) ||
+                  other.status != DownloadStatus.completed) &&
+              _taskFileEntities(other).any((e) {
+                final path = _paths.normalize(e.absolute.path);
+                return paths.any(
+                  (p) =>
+                      path == p ||
+                      _paths.isWithin(p, path) ||
+                      _paths.isWithin(path, p),
+                );
+              }),
+        );
+        if (shared || !await _deleteTaskFiles(task)) {
+          failed++;
+          continue;
+        }
+        await _removeMatching(
+          (other) => identical(other, task),
+          deleteFiles: false,
+        );
+        deleted++;
+      }
+      await AppStorage.downloadTasksBox.flush();
+      return (deleted: deleted, failed: failed);
+    });
+    // Serialize against normal cache cleanup and any next download. Report
+    // errors to the caller without poisoning subsequent cleanup operations.
+    _fileCleanup = operation.then<void>(
+      (_) {},
+      onError: (Object error, StackTrace stack) {
+        Log.e('Download', '批量删除未完成', error, stack);
+      },
+    );
+    return operation;
+  }
+
+  List<FileSystemEntity> _taskFileEntities(DownloadTask task) {
     final filePath = task.filePath;
     final sidecar = task.danmakuPath;
-    for (final entity in [
+    return [
       if (sidecar != null) File(sidecar),
       if (task.partialPath != null) File(task.partialPath!),
       if (filePath != null)
@@ -666,15 +736,22 @@ class DownloadService {
           File(filePath).parent
         else
           File(filePath),
-    ]) {
+    ];
+  }
+
+  Future<bool> _deleteTaskFiles(DownloadTask task) async {
+    var success = true;
+    for (final entity in _taskFileEntities(task)) {
       try {
         await entity.delete(recursive: entity is Directory);
       } on PathNotFoundException {
         continue;
       } on FileSystemException catch (e) {
+        success = false;
         Log.w('Download', '删除缓存失败', e);
       }
     }
+    return success;
   }
 
   void _processQueue() {

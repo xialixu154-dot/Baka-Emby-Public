@@ -39,6 +39,17 @@ class _FakeDownloadService extends DownloadService {
     if (failFirst && initCalls == 1) throw StateError('fixture');
   }
 
+  final deletedBatches = <Set<String>>[];
+  @override
+  Future<({int deleted, int failed})> deleteCompletedTasks(
+    Iterable<DownloadTask> selected,
+  ) async {
+    final ids = selected.map((t) => t.id).toSet();
+    deletedBatches.add(ids);
+    rows.value = rows.value.where((t) => !ids.contains(t.id)).toList();
+    return (deleted: ids.length, failed: 0);
+  }
+
   @override
   void restartDownload(DownloadTask task) => restarts++;
 
@@ -68,6 +79,70 @@ DownloadTask _row(
 );
 
 void main() {
+  testWidgets(
+    'completed bulk deletion select all, clear, cancellation and exact confirmation',
+    (tester) async {
+      final service = _FakeDownloadService();
+      downloads = service;
+      final one = _row('one', 'a', '第一集');
+      final two = _row('two', 'a', '第二集');
+      one.progress.value = (
+        bytes: 4 * 1024 * 1024,
+        total: 4 * 1024 * 1024,
+        fraction: 1.0,
+      );
+      two.progress.value = (
+        bytes: 8 * 1024 * 1024,
+        total: 8 * 1024 * 1024,
+        fraction: 1.0,
+      );
+      final paused = _row('partial', 'b', '未完成', status: DownloadStatus.paused);
+      service.rows.value = [one, two, paused];
+      tester.view.physicalSize = const Size(320, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(const MaterialApp(home: DownloadManagerPage()));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('批量删除'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('select-partial')), findsNothing);
+      await tester.tap(find.text('全选'));
+      await tester.pumpAndSettle();
+      expect(find.text('已选 2 项 · 仅删除已下载原片'), findsOneWidget);
+      await tester.tap(find.text('取消全选'));
+      await tester.pumpAndSettle();
+      expect(find.text('已选 0 项 · 仅删除已下载原片'), findsOneWidget);
+      expect(
+        tester
+            .widget<OutlinedButton>(find.widgetWithText(OutlinedButton, '删除所选'))
+            .onPressed,
+        isNull,
+      );
+      await tester.tap(find.text('全选'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除所选'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('共 2 个已下载视频，约 12.0 MB'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(service.deletedBatches, isEmpty);
+      await tester.tap(find.text('删除所选'));
+      await tester.pumpAndSettle();
+      // A newly finished download during the dialog is not part of the confirmation.
+      service.rows.value = [...service.rows.value, _row('new', 'c', '新完成')];
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确认删除'));
+      await tester.pumpAndSettle();
+      expect(service.deletedBatches.single, {'one', 'two'});
+      expect(service.rows.value.map((t) => t.id), ['partial', 'new']);
+      expect(find.text('已删除 2 项'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      await service.dispose();
+    },
+  );
+
   testWidgets(
     'selected task management never silently restarts or deletes files',
     (tester) async {

@@ -45,6 +45,81 @@ Future<void> _waitDownload(DownloadTask task, DownloadStatus expected) async {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  test(
+    'bulk deletion removes only confirmed completed files and preserves failed and unselected records',
+    () async {
+      final root = await Directory.systemTemp.createTemp('baka-bulk-delete-');
+      addTearDown(() => root.delete(recursive: true));
+      await Hive.openBox<dynamic>(
+        AppStorage.downloadTasksBoxName,
+        bytes: Uint8List(0),
+      );
+      addTearDown(Hive.close);
+      final service = DownloadService();
+      addTearDown(service.dispose);
+      await service.init();
+      Future<DownloadTask> row(
+        String id,
+        DownloadStatus status, {
+        String? path,
+      }) async {
+        final file =
+            path ??
+            (await File('${root.path}/$id.mp4').writeAsBytes([1, 2, 3])).path;
+        return DownloadTask(
+          id: id,
+          title: id,
+          filename: '$id.mp4',
+          url: 'https://download.test/$id',
+          status: status,
+          filePath: file,
+        );
+      }
+
+      final one = await row('one', DownloadStatus.completed);
+      final two = await row('two', DownloadStatus.completed);
+      final partial = await row('partial', DownloadStatus.paused);
+      final kept = await row('kept', DownloadStatus.completed);
+      final shared = await row(
+        'shared',
+        DownloadStatus.completed,
+        path: kept.filePath,
+      );
+      final notFile = await Directory('${root.path}/not-file.mp4').create();
+      final failed = await row(
+        'failed',
+        DownloadStatus.completed,
+        path: notFile.path,
+      );
+      service.addTasks([one, two, partial, kept, shared, failed]);
+      final result = await service.deleteCompletedTasks([
+        one,
+        two,
+        shared,
+        failed,
+        partial,
+      ]);
+      expect(result, (deleted: 2, failed: 3));
+      expect(await File(one.filePath!).exists(), isFalse);
+      expect(await File(two.filePath!).exists(), isFalse);
+      expect(await File(partial.filePath!).exists(), isTrue);
+      expect(await File(kept.filePath!).exists(), isTrue);
+      expect(await notFile.exists(), isTrue);
+      expect(service.tasks.map((t) => t.id).toSet(), {
+        'partial',
+        'kept',
+        'shared',
+        'failed',
+      });
+      expect(AppStorage.downloadTasksBox.values.map((r) => r['id']).toSet(), {
+        'partial',
+        'kept',
+        'shared',
+        'failed',
+      });
+    },
+  );
+
   test('WebDAV downloads recover previous 401 tasks and use authenticated byte ranges after restart', () async {
     final previousOverrides = HttpOverrides.current;
     HttpOverrides.global = null;

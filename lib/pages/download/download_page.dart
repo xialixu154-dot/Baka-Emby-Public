@@ -25,6 +25,8 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
   bool _loading = true;
   bool _loadFailed = false;
   bool _selecting = false;
+  bool _deletingCompleted = false;
+  bool _deleting = false;
   final _selectedTasks = <String>{};
 
   bool _requiresIndividualApproval(DownloadTask task) =>
@@ -68,6 +70,117 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
         ),
       );
     }
+  }
+
+  void _enterCompletedDeletion() => setState(() {
+    _selecting = true;
+    _deletingCompleted = true;
+    _selectedTasks.clear();
+  });
+
+  Future<void> _deleteCompletedSelection() async {
+    if (_deleting) return;
+    final chosen = _service.tasks
+        .where(
+          (task) =>
+              task.status == DownloadStatus.completed &&
+              _selectedTasks.contains(task.id),
+        )
+        .toSet();
+    if (chosen.isEmpty) return;
+    final bytes = chosen.fold<int>(
+      0,
+      (sum, task) => sum + task.progress.value.bytes,
+    );
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('删除所选下载？'),
+        content: Text(
+          '共 ${chosen.length} 个已下载视频，约 ${formatBytes(bytes)}。'
+          '将删除本机下载文件，无法恢复。不会删除服务器影片、未完成任务或补帧成品。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: Text(
+              '确认删除',
+              style: TextStyle(
+                color: Theme.of(dialogContext).colorScheme.error,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true || _deleting) return;
+    setState(() => _deleting = true);
+    try {
+      final result = await _service.deleteCompletedTasks(chosen);
+      if (!mounted) return;
+      _selectedTasks.retainAll(_service.tasks.map((t) => t.id).toSet());
+      if (result.failed == 0) _exitSelection();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '已删除 ${result.deleted} 项' +
+                (result.failed > 0 ? ' · ${result.failed} 项未删除，请重试' : ''),
+          ),
+        ),
+      );
+    } catch (_) {
+      if (mounted)
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('删除或保存记录未完成，请检查剩余任务后重试')));
+    } finally {
+      if (mounted) setState(() => _deleting = false);
+    }
+  }
+
+  Widget _completedDeletionControls(List<DownloadTask> tasks) {
+    final count = tasks.where((t) => _selectedTasks.contains(t.id)).length;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('已选 $count 项 · 仅删除已下载原片'),
+          Wrap(
+            spacing: 8,
+            children: [
+              TextButton(
+                onPressed: _deleting || tasks.isEmpty
+                    ? null
+                    : () => setState(() {
+                        _selectedTasks.addAll(tasks.map((t) => t.id));
+                      }),
+                child: const Text('全选'),
+              ),
+              TextButton(
+                onPressed: _deleting || count == 0
+                    ? null
+                    : () => setState(_selectedTasks.clear),
+                child: const Text('取消全选'),
+              ),
+              OutlinedButton(
+                onPressed: _deleting || count == 0
+                    ? null
+                    : _deleteCompletedSelection,
+                child: Text(
+                  _deleting ? '正在删除…' : '删除所选',
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _selectionControls(List<DownloadTask> tasks) {
@@ -115,6 +228,7 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
 
   void _exitSelection() => setState(() {
     _selecting = false;
+    _deletingCompleted = false;
     _selectedTasks.clear();
   });
 
@@ -150,7 +264,10 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
         title: Text(widget.embedded ? '下载管理' : '缓存'),
         actions: [
           if (_selecting)
-            TextButton(onPressed: _exitSelection, child: const Text('完成')),
+            TextButton(
+              onPressed: _deleting ? null : _exitSelection,
+              child: const Text('完成'),
+            ),
           if (!_selecting &&
               Theme.of(context).platform == TargetPlatform.android)
             IconButton(
@@ -178,7 +295,14 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
             PopupMenuButton<String>(
               onSelected: (val) {
                 if (val == 'select_tasks') {
-                  setState(() => _selecting = true);
+                  setState(() {
+                    _selecting = true;
+                    _deletingCompleted = false;
+                  });
+                  return;
+                }
+                if (val == 'delete_completed') {
+                  _enterCompletedDeletion();
                   return;
                 }
                 if (val == 'pause_all') _service.pause();
@@ -192,6 +316,10 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
               },
               itemBuilder: (context) => const [
                 PopupMenuItem(value: 'select_tasks', child: Text('选择任务')),
+                PopupMenuItem(
+                  value: 'delete_completed',
+                  child: Text('批量删除已下载'),
+                ),
                 PopupMenuItem(value: 'pause_all', child: Text('全部暂停')),
                 PopupMenuItem(value: 'resume_all', child: Text('全部继续')),
                 PopupMenuItem(value: 'clear_completed', child: Text('清除已完成记录')),
@@ -273,16 +401,24 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
     final theme = Theme.of(context);
     if (_selecting) {
       final active = tasks
-          .where((t) => t.status != DownloadStatus.completed)
+          .where(
+            (t) => _deletingCompleted
+                ? t.status == DownloadStatus.completed
+                : t.status != DownloadStatus.completed,
+          )
           .toList()
           .reversed
           .toList();
       return Column(
         children: [
-          _selectionControls(active),
+          _deletingCompleted
+              ? _completedDeletionControls(active)
+              : _selectionControls(active),
           Expanded(
             child: active.isEmpty
-                ? const Center(child: Text('暂无需要管理的下载任务'))
+                ? Center(
+                    child: Text(_deletingCompleted ? '暂无已下载原片' : '暂无需要管理的下载任务'),
+                  )
                 : ListView.builder(
                     itemCount: active.length,
                     itemBuilder: (_, index) {
@@ -294,16 +430,20 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
                           [
                             task.subtitle,
                             task.status.label,
+                            if (_deletingCompleted)
+                              formatBytes(task.progress.value.bytes),
                           ].whereType<String>().join(' · '),
                         ),
                         value: _selectedTasks.contains(task.id),
-                        onChanged: (on) => setState(() {
-                          if (on == true) {
-                            _selectedTasks.add(task.id);
-                          } else {
-                            _selectedTasks.remove(task.id);
-                          }
-                        }),
+                        onChanged: _deleting
+                            ? null
+                            : (on) => setState(() {
+                                if (on == true) {
+                                  _selectedTasks.add(task.id);
+                                } else {
+                                  _selectedTasks.remove(task.id);
+                                }
+                              }),
                       );
                     },
                   ),
@@ -372,7 +512,20 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
               ],
               if (completed.isNotEmpty) ...[
                 SliverToBoxAdapter(
-                  child: _sectionTitle(theme, '已完成 · ${completed.length}'),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: _sectionTitle(
+                          theme,
+                          '已完成 · ${completed.length}',
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: _enterCompletedDeletion,
+                        child: const Text('批量删除'),
+                      ),
+                    ],
+                  ),
                 ),
                 SliverList.builder(
                   itemCount: completed.length,
