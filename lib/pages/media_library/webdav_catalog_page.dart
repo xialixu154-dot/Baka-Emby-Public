@@ -1504,7 +1504,8 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
                                   hintText: '输入片名',
                                   prefixIcon: Icon(Icons.search),
                                 ),
-                                onFieldSubmitted: (term) => Navigator.pop(ctx, term),
+                                onFieldSubmitted: (term) =>
+                                    Navigator.pop(ctx, term),
                               ),
                             ),
                             TextButton(
@@ -2177,6 +2178,12 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
                         children: [
                           Expanded(child: search),
                           ...actions,
+                          if (_query.isNotEmpty)
+                            action('退出搜索', Icons.close, () {
+                              // Clear only the active query. Keep history,
+                              // saved index and the user's category filters.
+                              setState(() => _query = '');
+                            }),
                         ],
                       ),
                       Padding(

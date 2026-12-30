@@ -228,6 +228,28 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.byKey(ValueKey(title.key)), findsOneWidget);
+        // Empty results still offer a direct exit on the wall; do not
+        // require reopening search or remove the stored search history.
+        await tester.tap(find.byKey(const ValueKey('webdav-open-search')));
+        await tester.pumpAndSettle();
+        await tester.enterText(search, '没有匹配的片名');
+        await tester.testTextInput.receiveAction(TextInputAction.search);
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 30)),
+        );
+        await tester.pumpAndSettle();
+        expect(find.byKey(ValueKey(title.key)), findsNothing);
+        expect(find.byTooltip('退出搜索'), findsOneWidget);
+        tester.view.physicalSize = const Size(320, 740);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        await tester.tap(find.byTooltip('退出搜索'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(ValueKey(title.key)), findsOneWidget);
+        expect(find.byTooltip('退出搜索'), findsNothing);
+        expect(find.byType(BottomSheet), findsNothing);
+        expect(store.searches(provider.routeScope), ['没有匹配的片名', '星际']);
+        expect(provider.reads, 0);
         await tester.tap(find.byTooltip('历史记录'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('观看记录'));
