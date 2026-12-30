@@ -272,6 +272,15 @@ void main() {
       await tap('测试电影');
       expect(find.text('恢复播放'), findsOneWidget);
       expect(find.text('剩余 1 分钟'), findsOneWidget);
+      expect(find.text('下载'), findsOneWidget);
+      expect(
+        tester.getTopLeft(find.text('恢复播放')).dy,
+        lessThan(tester.getTopLeft(find.text('版本')).dy),
+      );
+      expect(
+        tester.getBottomLeft(find.text('剩余 1 分钟')).dy,
+        lessThan(tester.getTopLeft(find.text('版本')).dy),
+      );
       await tap('音轨');
       await tap('声音1');
       await tap('字幕');

@@ -224,11 +224,33 @@ class _DetailState extends State<_Detail> {
               ],
             ),
             const SizedBox(height: 12),
-            OutlinedButton.icon(
-              onPressed: busy ? null : _download,
-              icon: const Icon(Icons.download_outlined),
-              label: const Text('下载'),
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: busy ? null : () => play(),
+                    icon: const Icon(Icons.play_arrow),
+                    label: Text(position > 0 ? '恢复播放' : '播放'),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: busy ? null : _download,
+                    icon: const Icon(Icons.download_outlined),
+                    label: const Text('下载'),
+                  ),
+                ),
+              ],
             ),
+            if (position > 0 && length > position) ...[
+              const SizedBox(height: 12),
+              LinearProgressIndicator(value: position / length),
+              Text(
+                '剩余 ${((length - position) / 60000).ceil()} 分钟',
+                textAlign: TextAlign.end,
+              ),
+            ],
             row('版本', version(source), () async {
               final i = await pick(
                 '版本',
@@ -247,19 +269,6 @@ class _DetailState extends State<_Detail> {
               }
             }),
             row('字幕', sub, () => subtitles(sub)),
-            FilledButton.icon(
-              onPressed: busy ? null : () => play(),
-              icon: const Icon(Icons.play_arrow),
-              label: Text(position > 0 ? '恢复播放' : '播放'),
-            ),
-            if (position > 0 && length > position) ...[
-              const SizedBox(height: 12),
-              LinearProgressIndicator(value: position / length),
-              Text(
-                '剩余 ${((length - position) / 60000).ceil()} 分钟',
-                textAlign: TextAlign.end,
-              ),
-            ],
           ],
         ),
       ),
