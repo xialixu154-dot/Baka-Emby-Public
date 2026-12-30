@@ -1244,7 +1244,9 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
     if (control == null)
       return Column(
         children: [
-          Text(_error == null ? '正在准备安全配对' : '配对尚未启动'),
+          Text(
+            _error == null && _state.errorCode == null ? '正在准备安全配对' : '配对尚未启动',
+          ),
           if (!_busy && !_starting)
             OutlinedButton(
               onPressed: () =>
@@ -1504,7 +1506,7 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
 
   @override
   Widget build(BuildContext context) {
-    final error = _error ?? (_state.errorCode != null ? '手机直连暂时不可用，请重试' : null);
+    final error = offlineP2pErrorMessage(_state.errorCode) ?? _error;
     return Scaffold(
       appBar: AppBar(
         title: const Text('共享影片'),

@@ -55,6 +55,14 @@ class OfflineShareDiagnostics {
     'unexpectedRole',
     'unexpectedPeer',
     'connectionTimeout',
+    'busy',
+    'createFailed',
+    'createFailedLocationOff',
+    'connectFailed',
+    'channelLost',
+    'cleanupRequired',
+    'sessionBusy',
+    'notificationDenied',
     'cleanupFailed',
   };
   static String _safeCode(String? code) => code == null

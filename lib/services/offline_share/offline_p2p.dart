@@ -15,6 +15,25 @@ enum OfflineP2pPhase {
 
 enum OfflineP2pRole { none, host, guest }
 
+/// User-visible messages from fixed native reason codes. No raw system text
+/// or addresses are displayed, and the app never enables system settings.
+String? offlineP2pErrorMessage(String? code) => switch (code) {
+  null => null,
+  'locationDisabled' => '请打开系统位置信息，再点重试。手机直连无需互联网，本应用不读取 GPS。',
+  'createFailedLocationOff' => '建立直连组失败，系统位置信息未开启。请打开后重试。',
+  'wifiDisabled' => '请开启 Wi-Fi 功能，不必连接路由器',
+  'permissionDenied' => '请允许附近设备权限，才能建立手机直连',
+  'busy' => '系统 Wi-Fi 直连暂时忙，请稍后重试',
+  'createFailed' => '系统拒绝建立直连组，请停止共享后重新连接',
+  'connectFailed' => '系统未能连接对方手机，请重新配对',
+  'groupAlreadyExists' => '系统已有直连组，请先结束原连接再重试',
+  'unsupported' => '这台设备不支持 Wi-Fi 直连',
+  'channelUnavailable' || 'channelLost' => '手机直连服务暂不可用，请重试',
+  'cleanupRequired' || 'cleanupFailed' => '原直连组尚未释放，请稍后重试',
+  'connectionTimeout' => '直连等待超时，请重新配对',
+  _ => '手机直连暂时不可用，请重试',
+};
+
 @immutable
 class OfflineP2pPeer {
   const OfflineP2pPeer({
@@ -144,7 +163,9 @@ class OfflineP2pState {
     final connected = phase == OfflineP2pPhase.connected;
     return OfflineP2pState(
       revision: value['revision'] is int ? value['revision'] as int : -1,
-      receiveStopRevision: value['receiveStopRevision'] is int ? value['receiveStopRevision'] as int : 0,
+      receiveStopRevision: value['receiveStopRevision'] is int
+          ? value['receiveStopRevision'] as int
+          : 0,
       phase: phase,
       role: role,
       supported: value['supported'] == true,
@@ -175,10 +196,8 @@ class OfflineP2pState {
   }
 }
 
-typedef OfflineP2pInvoke = Future<Object?> Function(
-  String method,
-  Map<String, Object?>? arguments,
-);
+typedef OfflineP2pInvoke =
+    Future<Object?> Function(String method, Map<String, Object?>? arguments);
 
 /// Android Wi-Fi Direct transport only. No Internet, router, hotspot or
 /// process-wide route binding. The caller must explicitly start a group,
@@ -299,8 +318,10 @@ class OfflineP2p {
   Future<OfflineP2pState> createGroup() => _command('createGroup');
   Future<OfflineP2pState> advertisePairing(String nonce) =>
       _command('advertisePairing', {'pairingNonce': nonce});
-  Future<OfflineP2pState> discoverPeers({String? pairingNonce}) =>
-      _command('discoverPeers', pairingNonce == null ? null : {'pairingNonce': pairingNonce});
+  Future<OfflineP2pState> discoverPeers({String? pairingNonce}) => _command(
+    'discoverPeers',
+    pairingNonce == null ? null : {'pairingNonce': pairingNonce},
+  );
   Future<OfflineP2pState> connect(String deviceAddress) =>
       _command('connect', {'deviceAddress': deviceAddress});
   Future<OfflineP2pState> beginReceive() => _command('beginReceive');
@@ -312,8 +333,11 @@ class OfflineP2p {
     try {
       final result = await _invoke('availableBytes', {'path': path});
       return result is int && result >= 0 ? result : -1;
-    } catch (_) { return -1; }
+    } catch (_) {
+      return -1;
+    }
   }
+
   Future<OfflineP2pState> disconnect() => _command('disconnect');
 
   /// The singleton should live for the app lifetime. Leaving a share should

@@ -129,6 +129,64 @@ class _PairControl extends OfflinePairingControlClient {
 
 void main() {
   testWidgets(
+    'location-blocked host can retry explicitly without scanning or touching downloads',
+    (tester) async {
+      final events = StreamController<Object?>.broadcast();
+      final calls = <String>[];
+      var revision = 0;
+      var location = false;
+      Map<String, Object?> state({
+        String phase = 'idle',
+        String role = 'none',
+        String? error,
+      }) => {
+        'revision': ++revision,
+        'phase': phase,
+        'role': role,
+        'supported': true,
+        'wifiEnabled': true,
+        'permissionGranted': true,
+        'notificationPermissionGranted': true,
+        'locationEnabled': location,
+        'foregroundActive': false,
+        'groupFormed': false,
+        'errorCode': error,
+      };
+      final p2p = OfflineP2p.testing(
+        invoke: (method, args) async {
+          calls.add(method);
+          if (method == 'createGroup')
+            return location
+                ? state(phase: 'creating', role: 'host')
+                : state(phase: 'error', error: 'locationDisabled');
+          return state();
+        },
+        nativeEvents: events.stream,
+      );
+      addTearDown(() async {
+        await p2p.dispose(disconnectSession: false);
+        await events.close();
+      });
+      await tester.pumpWidget(MaterialApp(home: OfflineSharePage(p2p: p2p)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('显示我的共享二维码'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('请打开系统位置信息'), findsOneWidget);
+      expect(find.text('配对尚未启动'), findsOneWidget);
+      expect(calls.where((v) => v == 'createGroup').length, 1);
+      location = true;
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('请打开系统位置信息'), findsNothing);
+      expect(find.text('正在准备安全配对'), findsOneWidget);
+      expect(calls.where((v) => v == 'createGroup').length, 2);
+      expect(calls, isNot(contains('discoverPeers')));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pumpAndSettle();
+    },
+  );
+
+  testWidgets(
     'v2 role confirmation gates media; scan direction does not auto-read files',
     (tester) async {
       final events = StreamController<Object?>.broadcast();

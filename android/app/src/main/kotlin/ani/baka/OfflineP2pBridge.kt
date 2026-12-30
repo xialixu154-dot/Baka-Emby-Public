@@ -444,7 +444,9 @@ internal class OfflineP2pBridge(
     }
 
     private fun createGroup(result: MethodChannel.Result) {
-        val c = idleAvailable(result, false) ?: return
+        val locationNeeded = OfflineP2pCompatibility.hostNeedsLocation(
+            Build.MANUFACTURER, Build.BRAND, Build.VERSION.SDK_INT)
+        val c = idleAvailable(result, locationNeeded) ?: return
         val token = ++epoch
         role = "host"; phase = "creating"; error = null
         emit()
@@ -467,7 +469,9 @@ internal class OfflineP2pBridge(
                 override fun onFailure(reason: Int) {
                     if (disposed || token != epoch) return
                     sessionRequested = false
-                    beginCleanup(if (reason == WifiP2pManager.BUSY) "busy" else if (reason == WifiP2pManager.P2P_UNSUPPORTED) "unsupported" else "createFailed")
+                    beginCleanup(OfflineP2pCompatibility.createFailure(
+                        reason == WifiP2pManager.P2P_UNSUPPORTED,
+                        reason == WifiP2pManager.BUSY, locationOn()))
                 }
             })
         }
