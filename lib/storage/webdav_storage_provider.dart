@@ -394,6 +394,26 @@ class WebDavStorageProvider extends StorageProvider {
     return b.length == 16 && (b[0] & 0xe0) == 0x20;
   }
 
+  /// Classify blocked addresses without ever emitting IPs, names or allowing
+  /// reserved addresses through the redirect guard. The benchmark range is
+  /// also used by some VPN synthetic DNS implementations.
+  static WebDavSidecarFault? sidecarAddressFault(
+    List<InternetAddress> addresses,
+  ) {
+    if (addresses.isEmpty) return WebDavSidecarFault.privateHost;
+    final blocked = addresses.where((v) => !_globallyRoutable(v)).toList();
+    if (blocked.isEmpty) return null;
+    if (blocked.every(
+      (v) =>
+          v.type == InternetAddressType.IPv4 &&
+          v.rawAddress[0] == 198 &&
+          (v.rawAddress[1] == 18 || v.rawAddress[1] == 19),
+    )) {
+      return WebDavSidecarFault.dnsSyntheticRange;
+    }
+    return WebDavSidecarFault.privateHost;
+  }
+
   final Dio? _publicAssetClient;
   late final _publicAssetDio =
       _publicAssetClient ??
@@ -487,10 +507,11 @@ class WebDavStorageProvider extends StorageProvider {
             throw const FormatException('sidecarRedirectRejected');
           }
           if (!signedGateway && _publicAssetClient == null) {
-            final addresses = await InternetAddress.lookup(next.host)
-                .timeout(const Duration(seconds: 4));
-            if (addresses.isEmpty || !addresses.every(_globallyRoutable)) {
-              fault = WebDavSidecarFault.privateHost;
+            final addresses = await InternetAddress.lookup(
+              next.host,
+            ).timeout(const Duration(seconds: 4));
+            fault = sidecarAddressFault(addresses);
+            if (fault != null) {
               throw const FormatException('sidecarRedirectPrivateHost');
             }
           }

@@ -66,6 +66,20 @@ class PosterMatch {
   }
 }
 
+enum PosterLookupState { matched, noMatch, deferred }
+
+class PosterLookupResult {
+  const PosterLookupResult(this.state, [this.match]);
+  final PosterLookupState state;
+  final PosterMatch? match;
+}
+
+// A separate attempt marker for each asynchronous lookup, even when three
+// requests are resolving concurrently. Never use a global last-error flag.
+class _PosterAttempt {
+  bool deferred = false;
+}
+
 /// This client only sees a cleaned title, year and optional public IMDb ID.
 /// The WebDAV server address and credentials are never passed to it.
 class WebDavPosterLookup {
@@ -90,7 +104,13 @@ class WebDavPosterLookup {
   final DeepSeekMetadataAssist? assist;
   int _queued = 0;
   final _waiting = <String, _PosterJob>{};
-  final _active = <String, Future<PosterMatch?>>{};
+  final _active = <String, Future<PosterLookupResult>>{};
+  static final _attemptKey = Object();
+  static void _deferAttempt() {
+    final attempt = Zone.current[_attemptKey];
+    if (attempt is _PosterAttempt) attempt.deferred = true;
+  }
+
   final _cancelTokens = <CancelToken>{};
   bool _closed = false;
   final _next = <String, DateTime>{};
@@ -270,7 +290,10 @@ class WebDavPosterLookup {
     Map<String, dynamic>? post,
     String? bearer,
   }) async {
-    if (_closed) throw StateError('closed');
+    if (_closed) {
+      _deferAttempt();
+      throw StateError('closed');
+    }
     final host = uri.host;
     if (bearer != null &&
         (uri.scheme != 'https' ||
@@ -281,6 +304,7 @@ class WebDavPosterLookup {
     final blocked = _blockedUntil[host];
     if (blocked != null && now.isBefore(blocked)) {
       note(_origin(uri), 'cooldown');
+      _deferAttempt();
       throw StateError('metadata cooldown');
     }
     final previous = _next[host] ?? now;
@@ -290,11 +314,15 @@ class WebDavPosterLookup {
     );
     if (now.isBefore(reserved))
       await Future<void>.delayed(reserved.difference(now));
-    if (_closed) throw StateError('closed');
+    if (_closed) {
+      _deferAttempt();
+      throw StateError('closed');
+    }
     // A request that was queued before a 429 must respect the new cooldown.
     final delayedBlock = _blockedUntil[host];
     if (delayedBlock != null && DateTime.now().isBefore(delayedBlock)) {
       note(_origin(uri), 'cooldown');
+      _deferAttempt();
       throw StateError('metadata cooldown');
     }
     final sw = Stopwatch()..start();
@@ -372,6 +400,9 @@ class WebDavPosterLookup {
       return value;
     } catch (error) {
       final status = error is DioException ? error.response?.statusCode : null;
+      // A verified absent ID (404) is a real result. Every other failure
+      // leaves the identification incomplete; do not negative-cache it.
+      if (status != 404) _deferAttempt();
       note(
         _origin(uri),
         _error(error),
@@ -840,6 +871,7 @@ class WebDavPosterLookup {
                   : null) ??
               await _tmdb(title, series, year, imdb, tmdb);
         } catch (_) {
+          _deferAttempt();
           return null;
         }
       }
@@ -847,14 +879,18 @@ class WebDavPosterLookup {
         try {
           final direct = await _byId(imdb!, series, year);
           if (direct != null) return direct;
-        } catch (_) {}
+        } catch (_) {
+          _deferAttempt();
+        }
       if (canTmdb) {
         try {
           final direct =
               (series ? await _tmdbSeasonal(title, year, imdb, tmdb) : null) ??
               await _tmdb(title, series, year, imdb, tmdb);
           if (direct != null) return direct;
-        } catch (_) {}
+        } catch (_) {
+          _deferAttempt();
+        }
       }
       // A trusted identifier must never be replaced by an unrelated title hit.
       return null;
@@ -867,6 +903,7 @@ class WebDavPosterLookup {
                   : null) ??
               await _tmdb(title, series, year, null, tmdb);
         } catch (_) {
+          _deferAttempt();
           return null;
         }
       }
@@ -883,7 +920,9 @@ class WebDavPosterLookup {
       try {
         final match = await _byId('tt13016388', true, '2024');
         if (match != null) return match;
-      } catch (_) {}
+      } catch (_) {
+        _deferAttempt();
+      }
     }
     // Exact title/year pairs verified with IMDb release information.
     // These cached identities complement general lookup, never replace it.
@@ -899,12 +938,16 @@ class WebDavPosterLookup {
       try {
         final direct = await _byId(verifiedAlias, false, year);
         if (direct != null) return direct;
-      } catch (_) {}
+      } catch (_) {
+        _deferAttempt();
+      }
       if (canTmdb) {
         try {
           final direct = await _tmdb(title, false, year, verifiedAlias, null);
           if (direct != null) return direct;
-        } catch (_) {}
+        } catch (_) {
+          _deferAttempt();
+        }
       }
     }
     final mode = series ? 'series' : 'movie';
@@ -918,7 +961,9 @@ class WebDavPosterLookup {
             (series ? await _tmdbSeasonal(query, year, null, null) : null);
         received = true;
         if (match != null) return match;
-      } catch (_) {}
+      } catch (_) {
+        _deferAttempt();
+      }
     }
     final uri = Uri.parse(
       'https://v3-cinemeta.strem.io/catalog/' +
@@ -940,13 +985,17 @@ class WebDavPosterLookup {
           year: year,
         );
         if (direct != null) return direct;
-      } catch (_) {}
+      } catch (_) {
+        _deferAttempt();
+      }
     if (canCinemeta && RegExp(r'[\u3400-\u9fff]').hasMatch(query)) {
       try {
         final translated = await _wikidata(query, series, year);
         received = true;
         if (translated != null) return translated;
-      } catch (_) {}
+      } catch (_) {
+        _deferAttempt();
+      }
     }
     if (!excludedSources.contains('Bangumi'))
       try {
@@ -974,9 +1023,13 @@ class WebDavPosterLookup {
           series: series,
         );
         if (match != null) return match;
-      } catch (_) {}
+      } catch (_) {
+        _deferAttempt();
+      }
     // A network outage isn't an identification failure and doesn't spend AI.
     if (received &&
+        !(Zone.current[_attemptKey] is _PosterAttempt &&
+            (Zone.current[_attemptKey] as _PosterAttempt).deferred) &&
         allowAi &&
         assist != null &&
         !_closed &&
@@ -1004,7 +1057,9 @@ class WebDavPosterLookup {
                 originalTitle: query,
               );
               if (verified != null) return verified;
-            } catch (_) {}
+            } catch (_) {
+              _deferAttempt();
+            }
           }
           if (canTmdb) {
             try {
@@ -1013,7 +1068,9 @@ class WebDavPosterLookup {
                   normalize(verified.title ?? '') == normalize(query)) {
                 return verified;
               }
-            } catch (_) {}
+            } catch (_) {
+              _deferAttempt();
+            }
           }
           return null;
         }
@@ -1041,8 +1098,31 @@ class WebDavPosterLookup {
     bool onlyId = false,
     bool allowAi = true,
     Set<String> excludedSources = const {},
+  }) async => (await lookupResult(
+    title: title,
+    series: series,
+    year: year,
+    imdb: imdb,
+    tmdb: tmdb,
+    visible: visible,
+    onlyId: onlyId,
+    allowAi: allowAi,
+    excludedSources: excludedSources,
+  )).match;
+
+  Future<PosterLookupResult> lookupResult({
+    required String title,
+    required bool series,
+    String? year,
+    String? imdb,
+    String? tmdb,
+    bool visible = true,
+    bool onlyId = false,
+    bool allowAi = true,
+    Set<String> excludedSources = const {},
   }) {
-    if (_closed) return Future.value(null);
+    if (_closed)
+      return Future.value(const PosterLookupResult(PosterLookupState.deferred));
     final clean = queryTitle(title);
     final safeYear = RegExp(r'^(19|20)\d{2}$').hasMatch(year ?? '')
         ? year
@@ -1067,7 +1147,9 @@ class WebDavPosterLookup {
       if (visible) waiting.visible = true;
       return waiting.result.future;
     }
-    if (_waiting.length >= 64) return Future.value(null);
+    if (_waiting.length >= 64) {
+      return Future.value(const PosterLookupResult(PosterLookupState.deferred));
+    }
     final job = _PosterJob(
       visible,
       () => _resolve(
@@ -1097,15 +1179,28 @@ class WebDavPosterLookup {
       _active[key] = job.result.future;
       unawaited(() async {
         PosterMatch? match;
+        final attempt = _PosterAttempt();
         try {
-          match = await job.resolve();
-          if (!_closed) note('match', match == null ? 'noMatch' : 'matched');
+          match = await runZoned(
+            job.resolve,
+            zoneValues: {_attemptKey: attempt},
+          );
         } catch (_) {
+          attempt.deferred = true;
         } finally {
+          final state = _closed || (match == null && attempt.deferred)
+              ? PosterLookupState.deferred
+              : match == null
+              ? PosterLookupState.noMatch
+              : PosterLookupState.matched;
+          if (!_closed) note('match', state.name);
           _queued--;
           _active.remove(key);
-          if (!job.result.isCompleted)
-            job.result.complete(_closed ? null : match);
+          if (!job.result.isCompleted) {
+            job.result.complete(
+              PosterLookupResult(state, _closed ? null : match),
+            );
+          }
           _pump();
         }
       }());
@@ -1237,7 +1332,10 @@ class WebDavPosterLookup {
   void dispose() {
     _closed = true;
     for (final pending in _waiting.values) {
-      if (!pending.result.isCompleted) pending.result.complete(null);
+      if (!pending.result.isCompleted)
+        pending.result.complete(
+          const PosterLookupResult(PosterLookupState.deferred),
+        );
     }
     _waiting.clear();
     for (final token in _cancelTokens.toList()) {
@@ -1253,5 +1351,5 @@ class _PosterJob {
   _PosterJob(this.visible, this.resolve);
   bool visible;
   final Future<PosterMatch?> Function() resolve;
-  final result = Completer<PosterMatch?>();
+  final result = Completer<PosterLookupResult>();
 }

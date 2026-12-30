@@ -7,6 +7,7 @@ import 'package:dio/dio.dart';
 import 'package:baka/storage/storage_config.dart';
 import 'package:baka/storage/storage_provider.dart';
 import 'package:baka/storage/webdav_storage_provider.dart';
+import 'package:baka/storage/webdav_diagnostics.dart';
 import 'package:baka/storage/webdav_catalog.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -40,6 +41,34 @@ class PublicArtworkFixture implements HttpClientAdapter {
 }
 
 void main() {
+  test('synthetic DNS range and private targets remain blocked', () {
+    WebDavSidecarFault? classify(List<String> addresses) =>
+        WebDavStorageProvider.sidecarAddressFault(
+          addresses.map(InternetAddress.new).toList(),
+        );
+    expect(classify(['198.18.0.3']), WebDavSidecarFault.dnsSyntheticRange);
+    expect(
+      classify(['198.19.255.255', '8.8.8.8']),
+      WebDavSidecarFault.dnsSyntheticRange,
+    );
+    expect(
+      classify(['198.18.0.3', '192.168.1.2']),
+      WebDavSidecarFault.privateHost,
+    );
+    for (final ip in [
+      '127.0.0.1',
+      '169.254.169.254',
+      '10.0.0.1',
+      '100.64.0.1',
+      '::1',
+      'fd00::1',
+    ]) {
+      expect(classify([ip]), WebDavSidecarFault.privateHost);
+    }
+    expect(classify([]), WebDavSidecarFault.privateHost);
+    expect(classify(['8.8.8.8', '2606:4700:4700::1111']), isNull);
+  });
+
   test(
     'metadata accepts gateway direct children without self; ordinary browse and escape remain strict',
     () async {

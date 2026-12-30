@@ -243,57 +243,157 @@ class NetflixFixture extends FixtureAdapter {
   }
 }
 
-void main() {
-  test('actual Chinese film names and old adaptation preserve exact year; official Cinemeta redirect', () async {
-    final f = ActualTitleFixture();
-    final lookup = WebDavPosterLookup(client: Dio()..httpClientAdapter = f);
-    addTearDown(lookup.dispose);
-    for (final row in [
-      ('你永远比那些家伙年轻', '2021', 'tt20752228'),
-      ('佩小姐的奇幻城堡', '2016', 'tt1935859'),
-      ('倩女幽魂', '1960', 'tt0059029'),
-    ]) {
-      expect(
-        (await lookup.lookup(
-          title: row.$1,
-          series: false,
-          year: row.$2,
-        ))?.verifiedImdb,
-        row.$3,
-      );
-    }
-    expect(f.requests.any((r) => r.uri.host == 'cinemeta-live.strem.io'), true);
-    expect(
-      WebDavPosterLookup.allowedImage(
-        'https://live.metahub.space/poster/small/tt0059029/img',
+class _OfflineMetadataFixture extends FixtureAdapter {
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? stream,
+    Future<void>? cancel,
+  ) async {
+    requests.add(options);
+    throw DioException(
+      requestOptions: options,
+      type: DioExceptionType.connectionTimeout,
+    );
+  }
+}
+
+class _EmptyMetadataFixture extends FixtureAdapter {
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? stream,
+    Future<void>? cancel,
+  ) async {
+    requests.add(options);
+    return ResponseBody.fromString(
+      jsonEncode(
+        options.uri.host == 'api.bgm.tv' ? {'data': []} : {'metas': []},
       ),
-      true,
+      200,
+      headers: {
+        Headers.contentTypeHeader: ['application/json'],
+      },
     );
-    expect(
-      (await lookup.lookup(
-        title: '倩女幽魂',
+  }
+}
+
+void main() {
+  test(
+    'timeouts and provider cooldown are deferred, never a real no-match',
+    () async {
+      final adapter = _OfflineMetadataFixture();
+      final lookup = WebDavPosterLookup(
+        client: Dio()..httpClientAdapter = adapter,
+        tmdbToken: 'fixture',
+      );
+      addTearDown(lookup.dispose);
+      final first = await lookup.lookupResult(
+        title: 'Interstellar',
         series: false,
-        year: '1987',
-      ))?.verifiedImdb,
-      isNot('tt0059029'),
+      );
+      expect(first.state, PosterLookupState.deferred);
+      expect(first.match, isNull);
+      final count = adapter.requests.length;
+      final second = await lookup.lookupResult(
+        title: 'Another Film',
+        series: false,
+      );
+      expect(second.state, PosterLookupState.deferred);
+      expect(adapter.requests.length, count);
+      expect(WebDavPosterLookup.diagnostics.last, endsWith('match deferred'));
+    },
+  );
+
+  test('successful empty responses produce confirmed no-match', () async {
+    final lookup = WebDavPosterLookup(
+      client: Dio()..httpClientAdapter = _EmptyMetadataFixture(),
     );
+    addTearDown(lookup.dispose);
+    final result = await lookup.lookupResult(
+      title: 'Not a real title',
+      series: false,
+    );
+    expect(result.state, PosterLookupState.noMatch);
+    expect(result.match, isNull);
   });
 
-  test('explicit Netflix Chinese edition resolves only its canonical series through a same-origin redirect', () async {
-    final adapter = NetflixFixture();
-    final lookup = WebDavPosterLookup(
-      client: Dio()..httpClientAdapter = adapter,
-    );
-    addTearDown(lookup.dispose);
-    final match = await lookup.lookup(title: '三体奈飞版', series: true);
-    expect(match?.verifiedImdb, 'tt13016388');
-    expect(match?.year, '2024');
-    expect(adapter.requests.length, 2);
-    expect(
-      adapter.requests.every((r) => r.uri.host == 'v3-cinemeta.strem.io'),
-      true,
-    );
-  });
+  test(
+    'a concurrent successful match is not contaminated by another attempt',
+    () async {
+      final lookup = WebDavPosterLookup(
+        client: Dio()..httpClientAdapter = FixtureAdapter(),
+      );
+      addTearDown(lookup.dispose);
+      final results = await Future.wait([
+        lookup.lookupResult(title: 'Interstellar', year: '2014', series: false),
+        lookup.lookupResult(title: 'Unknown film', series: false),
+      ]);
+      expect(results.first.state, PosterLookupState.matched);
+      expect(results.first.match?.id, 'tt0816692');
+      expect(results.last.match, isNull);
+    },
+  );
+
+  test(
+    'actual Chinese film names and old adaptation preserve exact year; official Cinemeta redirect',
+    () async {
+      final f = ActualTitleFixture();
+      final lookup = WebDavPosterLookup(client: Dio()..httpClientAdapter = f);
+      addTearDown(lookup.dispose);
+      for (final row in [
+        ('你永远比那些家伙年轻', '2021', 'tt20752228'),
+        ('佩小姐的奇幻城堡', '2016', 'tt1935859'),
+        ('倩女幽魂', '1960', 'tt0059029'),
+      ]) {
+        expect(
+          (await lookup.lookup(
+            title: row.$1,
+            series: false,
+            year: row.$2,
+          ))?.verifiedImdb,
+          row.$3,
+        );
+      }
+      expect(
+        f.requests.any((r) => r.uri.host == 'cinemeta-live.strem.io'),
+        true,
+      );
+      expect(
+        WebDavPosterLookup.allowedImage(
+          'https://live.metahub.space/poster/small/tt0059029/img',
+        ),
+        true,
+      );
+      expect(
+        (await lookup.lookup(
+          title: '倩女幽魂',
+          series: false,
+          year: '1987',
+        ))?.verifiedImdb,
+        isNot('tt0059029'),
+      );
+    },
+  );
+
+  test(
+    'explicit Netflix Chinese edition resolves only its canonical series through a same-origin redirect',
+    () async {
+      final adapter = NetflixFixture();
+      final lookup = WebDavPosterLookup(
+        client: Dio()..httpClientAdapter = adapter,
+      );
+      addTearDown(lookup.dispose);
+      final match = await lookup.lookup(title: '三体奈飞版', series: true);
+      expect(match?.verifiedImdb, 'tt13016388');
+      expect(match?.year, '2024');
+      expect(adapter.requests.length, 2);
+      expect(
+        adapter.requests.every((r) => r.uri.host == 'v3-cinemeta.strem.io'),
+        true,
+      );
+    },
+  );
   test(
     'unrecognized image redirect uses only approved alternate size',
     () async {
@@ -377,96 +477,102 @@ void main() {
     },
   );
 
-  test('complete metadata and poster request use only the cleaned title and public image URL', () async {
-    final adapter = FixtureAdapter();
-    final dio = Dio()..httpClientAdapter = adapter;
-    final lookup = WebDavPosterLookup(client: dio);
-    addTearDown(lookup.dispose);
-    final match = await lookup.lookup(
-      title: 'Interstellar (2014)',
-      series: false,
-      year: '2014',
-    );
-    expect(match?.id, 'tt0816692');
-    expect(await lookup.image(match!.url), [255, 216, 255, 217]);
-    expect(adapter.requests.length, 2);
-    expect(
-      adapter.requests.first.uri.path,
-      '/catalog/movie/top/search=Interstellar.json',
-    );
-    expect(adapter.requests.last.uri.host, 'images.metahub.space');
-    expect(
-      adapter.requests.any(
-        (r) => r.headers.keys.any((k) => k.toLowerCase() == 'authorization'),
-      ),
-      isFalse,
-    );
-  });
-  test('exact title and year choose real poster and do not accept unrelated or foreign image origin', () {
-    final rows = [
-      movie('tt0816692', 'Interstellar', '2014'),
-      movie('tt5083736', 'Interstellar Wars', '2016'),
-    ];
-    expect(
-      WebDavPosterLookup.selectCinemeta(
-        rows,
+  test(
+    'complete metadata and poster request use only the cleaned title and public image URL',
+    () async {
+      final adapter = FixtureAdapter();
+      final dio = Dio()..httpClientAdapter = adapter;
+      final lookup = WebDavPosterLookup(client: dio);
+      addTearDown(lookup.dispose);
+      final match = await lookup.lookup(
         title: 'Interstellar (2014)',
         series: false,
         year: '2014',
-      )?.id,
-      'tt0816692',
-    );
-    expect(
-      WebDavPosterLookup.selectCinemeta(
-        rows,
-        title: 'Interstellar',
-        series: false,
-        year: '2025',
-      ),
-      isNull,
-    );
-    expect(
-      WebDavPosterLookup.selectCinemeta(
-        rows,
-        title: 'Interstellar',
-        series: true,
-      ),
-      isNull,
-    );
-    expect(
-      WebDavPosterLookup.selectCinemeta(
-        [
-          movie('tt0000001', 'Same', '2020'),
-          movie('tt0000002', 'Same', '2021'),
-        ],
-        title: 'Same',
-        series: false,
-      ),
-      isNull,
-    );
-    expect(
-      WebDavPosterLookup.selectCinemeta(
-        [movie('tt0816692', 'Interstellar', '2014', host: 'evil.example')],
-        title: 'Interstellar',
-        series: false,
-      ),
-      isNull,
-    );
-    expect(
-      WebDavPosterLookup.allowedImage(
-        'http://images.metahub.space/poster/small/x/img',
-      ),
-      isFalse,
-    );
-    expect(
-      WebDavPosterLookup.allowedImage(
-        'https://images.metahub.space.evil.example/poster/img',
-      ),
-      isFalse,
-    );
-    expect(WebDavPosterLookup.validTitle('001'), isFalse);
-    expect(WebDavPosterLookup.validTitle('001【公众号：资源分享】'), isFalse);
-  });
+      );
+      expect(match?.id, 'tt0816692');
+      expect(await lookup.image(match!.url), [255, 216, 255, 217]);
+      expect(adapter.requests.length, 2);
+      expect(
+        adapter.requests.first.uri.path,
+        '/catalog/movie/top/search=Interstellar.json',
+      );
+      expect(adapter.requests.last.uri.host, 'images.metahub.space');
+      expect(
+        adapter.requests.any(
+          (r) => r.headers.keys.any((k) => k.toLowerCase() == 'authorization'),
+        ),
+        isFalse,
+      );
+    },
+  );
+  test(
+    'exact title and year choose real poster and do not accept unrelated or foreign image origin',
+    () {
+      final rows = [
+        movie('tt0816692', 'Interstellar', '2014'),
+        movie('tt5083736', 'Interstellar Wars', '2016'),
+      ];
+      expect(
+        WebDavPosterLookup.selectCinemeta(
+          rows,
+          title: 'Interstellar (2014)',
+          series: false,
+          year: '2014',
+        )?.id,
+        'tt0816692',
+      );
+      expect(
+        WebDavPosterLookup.selectCinemeta(
+          rows,
+          title: 'Interstellar',
+          series: false,
+          year: '2025',
+        ),
+        isNull,
+      );
+      expect(
+        WebDavPosterLookup.selectCinemeta(
+          rows,
+          title: 'Interstellar',
+          series: true,
+        ),
+        isNull,
+      );
+      expect(
+        WebDavPosterLookup.selectCinemeta(
+          [
+            movie('tt0000001', 'Same', '2020'),
+            movie('tt0000002', 'Same', '2021'),
+          ],
+          title: 'Same',
+          series: false,
+        ),
+        isNull,
+      );
+      expect(
+        WebDavPosterLookup.selectCinemeta(
+          [movie('tt0816692', 'Interstellar', '2014', host: 'evil.example')],
+          title: 'Interstellar',
+          series: false,
+        ),
+        isNull,
+      );
+      expect(
+        WebDavPosterLookup.allowedImage(
+          'http://images.metahub.space/poster/small/x/img',
+        ),
+        isFalse,
+      );
+      expect(
+        WebDavPosterLookup.allowedImage(
+          'https://images.metahub.space.evil.example/poster/img',
+        ),
+        isFalse,
+      );
+      expect(WebDavPosterLookup.validTitle('001'), isFalse);
+      expect(WebDavPosterLookup.validTitle('001【公众号：资源分享】'), isFalse);
+    },
+  );
   test('Chinese anime exact title and public image origin', () {
     final rows = [
       {

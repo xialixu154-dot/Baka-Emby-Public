@@ -11,6 +11,7 @@ enum WebDavSidecarFault {
   originPath,
   policy,
   privateHost,
+  dnsSyntheticRange,
   size,
 }
 

@@ -799,6 +799,19 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
         }
       }
       final local = t.poster;
+      final localCacheKey = local == null
+          ? null
+          : 'local:' + _key + '|' + local;
+      // Successful local sidecars survive reopen and DNS outages. Scope to
+      // the authorized source; disk cache hashes the entire key.
+      if (localCacheKey != null && !_explicitRepair && _currentArt(epoch)) {
+        final cached = await _disk?.read(localCacheKey);
+        if (!_currentArt(epoch)) return null;
+        if (cached != null) {
+          if (await _validImage(cached) && _currentArt(epoch)) return cached;
+          await _disk?.remove(localCacheKey);
+        }
+      }
       if (local != null &&
           _currentArt(epoch) &&
           !DateTime.now().isBefore(
@@ -812,6 +825,9 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
           );
           if (await _validImage(bytes) && _currentArt(epoch)) {
             WebDavPosterLookup.note('localPoster', 'complete');
+            if (localCacheKey != null) {
+              unawaited(_disk?.write(localCacheKey, bytes) ?? Future.value());
+            }
             return bytes;
           }
           WebDavPosterLookup.note('localPoster', 'invalidImage');
@@ -865,11 +881,11 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
           }
           return image;
         }
-        if (_onlinePosters && _currentArt(epoch)) {
-          try {
-            await _posterCache?.delete(key);
-          } catch (_) {}
-        }
+        // A slow/unreachable image CDN is not evidence of a wrong match.
+        // Keep the verified identity, retry the image without a title lookup.
+        if (!_explicitRepair) return null;
+        // Explicit repair may seek an alternative, but retains the old match
+        // until a replacement is independently verified and usable.
       }
       if (!_onlinePosters ||
           !_currentArt(epoch) ||
@@ -877,10 +893,11 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
               !t.verifiedImdb &&
               !t.verifiedTmdb))
         return null;
-      final missAt = int.tryParse(_posterCache?.get('miss:' + key) ?? '') ?? 0;
+      final missAt =
+          int.tryParse(_posterCache?.get('miss:v3:' + key) ?? '') ?? 0;
       final now = DateTime.now().millisecondsSinceEpoch;
       if (missAt >= _retryAfter && now - missAt < 300000) return null;
-      match = await lookup.lookup(
+      final resolution = await lookup.lookupResult(
         title: t.metadataTitle ?? t.title,
         series: t.series,
         year: t.year,
@@ -889,7 +906,16 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
         visible: visible,
       );
       if (!_currentArt(epoch)) return null;
+      final previousMatch = match;
+      match = resolution.match;
       if (match != null) {
+        // Store verified metadata even if downloading its poster times out.
+        // Don't replace a prior cached identity until the new image succeeds.
+        if (previousMatch == null) {
+          try {
+            await _posterCache?.put(key, jsonEncode(match.toJson()));
+          } catch (_) {}
+        }
         var image = await _remoteImage(match, lookup, epoch);
         if (image == null && _currentArt(epoch)) {
           final alternative = await lookup.lookup(
@@ -922,11 +948,15 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
           return image;
         }
       }
-      // Temporary negative cache; explicit retry overrides it. No permanent blanks.
-      if (_currentArt(epoch)) {
+      // Only an actual no-match may be cached. Outages, queue backpressure
+      // and image fetch failures must retry without suppressing metadata.
+      if (_currentArt(epoch) &&
+          previousMatch == null &&
+          match == null &&
+          resolution.state == PosterLookupState.noMatch) {
         try {
           await _posterCache?.put(
-            'miss:' + key,
+            'miss:v3:' + key,
             DateTime.now().millisecondsSinceEpoch.toString(),
           );
         } catch (_) {}
@@ -1120,6 +1150,7 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
     try {
       await _posterCache?.delete(_titleKey(t));
       await _posterCache?.delete('miss:' + _titleKey(t));
+      await _posterCache?.delete('miss:v3:' + _titleKey(t));
     } catch (_) {}
     if (mounted) _retryArtwork();
   }

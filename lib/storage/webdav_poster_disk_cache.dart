@@ -4,8 +4,8 @@ import 'dart:convert';
 
 import 'package:crypto/crypto.dart';
 
-/// Bounded disposable artwork cache. Cache filenames are hashes of validated
-/// public image URLs, not media titles or server paths; never store a token.
+/// Bounded disposable artwork cache. Filenames are hashes of validated public
+/// image URLs or source-scoped local sidecar keys, never raw URLs or tokens.
 class WebDavPosterDiskCache {
   WebDavPosterDiskCache(
     this.directory, {
