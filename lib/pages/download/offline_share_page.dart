@@ -2,6 +2,9 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:baka/app/navigation.dart';
+import 'package:baka/instance.dart';
+import 'package:baka/services/device/android_device_profile.dart';
+import 'package:baka/services/device/android_profile_preferences.dart';
 import 'package:baka/services/download/download_manager.dart';
 import 'package:baka/services/offline_share/offline_p2p.dart';
 import 'package:baka/services/offline_share/offline_control_route.dart';
@@ -69,6 +72,7 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
   OfflinePairingControlClient? _controlClient;
   Map<String, dynamic>? _roleStatus;
   Timer? _roleTimer;
+  Stopwatch? _providerAddressWait;
   bool _roleBusy = false, _mediaAttempted = false, _stopping = false;
   bool get _modern => _mode == _Mode.host || _controlRoute != null;
   bool get _canProvide =>
@@ -394,6 +398,18 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
         throw const OfflinePairingException();
       }
       if (_canProvide && !_mediaAttempted) {
+        // On the scanning phone, group info can arrive before its P2P
+        // interface receives an IPv4 address. Do not fail permanently on
+        // the first null snapshot; the native bridge refreshes periodically.
+        if (!_state.isGroupOwner && _state.localAddress == null) {
+          _providerAddressWait ??= Stopwatch()..start();
+          if (_providerAddressWait!.elapsed < const Duration(seconds: 12))
+            return;
+          _mediaAttempted = true;
+          if (mounted) setState(() => _error = '直连地址尚未就绪，请停止后重新配对');
+          return;
+        }
+        _providerAddressWait = null;
         _mediaAttempted = true;
         await _startConfirmedMedia(generation);
       } else if (_canReceive && _client == null && !_mediaAttempted) {
@@ -770,6 +786,7 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
     _controlClient = null;
     _roleStatus = null;
     _mediaAttempted = false;
+    _providerAddressWait = null;
     _roleBusy = false;
     controlClient?.close();
     final server = _server, client = _client;
@@ -938,6 +955,12 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
     );
   }
 
+  String get _backgroundHint {
+    if (!Platform.isAndroid) return '';
+    final selected = AndroidProfilePreferences(Instances.sp).selection.selected;
+    return (selected ?? AndroidProfile.generic).backgroundGuidance;
+  }
+
   Widget _roleBody() {
     if (_client != null) return _guestBody();
     if (_server != null)
@@ -946,6 +969,8 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
           const Text('正在提供影片'),
           Text('$_shareCount 个已下载影片'),
           Text(_state.foregroundActive ? '后台共享服务已开启' : '请保持共享页面开启'),
+          if (!_state.foregroundActive && _backgroundHint.isNotEmpty)
+            Text(_backgroundHint, style: Theme.of(context).textTheme.bodySmall),
         ],
       );
     final status = _roleStatus;
@@ -1021,6 +1046,11 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
                     ? '后台接收服务已开启。划掉应用或强行停止会中断，已校验部分保留。'
                     : '后台服务未确认开启，请先保持页面打开',
               ),
+              if (!_state.foregroundActive && _backgroundHint.isNotEmpty)
+                Text(
+                  _backgroundHint,
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
               TextButton(
                 onPressed: _transfer!.cancelled
                     ? null

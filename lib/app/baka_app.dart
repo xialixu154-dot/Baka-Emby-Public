@@ -6,6 +6,8 @@ import 'package:baka/app/app_runtime.dart';
 import 'package:baka/app_state.dart';
 import 'package:baka/instance.dart';
 import 'package:baka/pages/home/home_page.dart';
+import 'package:baka/pages/setting/android_profile_dialog.dart';
+import 'package:baka/services/device/android_profile_preferences.dart';
 import 'package:baka/pages/library/library_page.dart';
 import 'package:baka/pages/mine/mine_page.dart';
 import 'package:baka/pages/download/download_page.dart';
@@ -113,6 +115,19 @@ class _MyHomePageState extends State<MyHomePage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (Platform.isAndroid && Instances.isBakaEmbyBuild && !Instances.isTV) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _confirmDeviceProfile(),
+      );
+    }
+  }
+
+  Future<void> _confirmDeviceProfile() async {
+    if (!mounted) return;
+    final store = AndroidProfilePreferences(Instances.sp);
+    final device = await detectAndroidDevice();
+    if (!mounted || device == null || store.selection.confirmed) return;
+    await showAndroidProfileDialog(context, device: device, store: store);
   }
 
   @override

@@ -14,6 +14,9 @@ import 'package:baka/core/app_storage.dart';
 import 'package:baka/core/content_filter.dart';
 import 'package:baka/instance.dart';
 import 'package:baka/pages/setting/ai_rule_settings_page.dart';
+import 'package:baka/pages/setting/android_profile_dialog.dart';
+import 'package:baka/services/device/android_device_profile.dart';
+import 'package:baka/services/device/android_profile_preferences.dart';
 import 'package:baka/pages/setting/bangumi_sync_page.dart';
 import 'package:baka/pages/login/account_security_page.dart';
 import 'package:baka/pages/setting/labs_settings_page.dart';
@@ -147,6 +150,18 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
     if (!confirmed) return;
     await _session.logout();
     if (mounted) Navigator.pop(context);
+  }
+
+  Future<void> _editAndroidProfile() async {
+    final device = await detectAndroidDevice();
+    if (!mounted || device == null) return;
+    final changed = await showAndroidProfileDialog(
+      context,
+      device: device,
+      store: AndroidProfilePreferences(Instances.sp),
+      manual: true,
+    );
+    if (changed == true && mounted) setState(() {});
   }
 
   @override
@@ -337,6 +352,22 @@ class _AppSettingsPageState extends State<AppSettingsPage> {
               ),
           ],
         ),
+        if (Platform.isAndroid && Instances.isBakaEmbyBuild && !Instances.isTV)
+          SettingsSection(
+            title: '设备适配',
+            children: [
+              SettingsTile(
+                icon: Icons.phone_android,
+                title: '手机系统适配',
+                value:
+                    AndroidProfilePreferences(
+                      Instances.sp,
+                    ).selection.selected?.label ??
+                    '未确认',
+                onTap: _editAndroidProfile,
+              ),
+            ],
+          ),
         SettingsSection(
           title: '网络',
           children: [
