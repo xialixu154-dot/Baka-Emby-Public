@@ -12,10 +12,12 @@ class WebDavPosterDiskCache {
     this.byteLimit = 64 * 1024 * 1024,
     this.fileLimit = 512,
     this.legacyDirectory,
+    this.thumbnailEncoder,
   });
   final Directory directory;
   final Directory? legacyDirectory;
   final int? byteLimit, fileLimit;
+  final Future<Uint8List> Function(Uint8List)? thumbnailEncoder;
   static const imageLimit = 2 * 1024 * 1024;
   String _file(String url) =>
       '${directory.path}/${sha256.convert(utf8.encode(url))}.poster';
@@ -82,7 +84,11 @@ class WebDavPosterDiskCache {
             '${target.path}.${DateTime.now().microsecondsSinceEpoch}.part',
           );
           try {
-            await entry.copy(temp.path);
+            final original = await entry.readAsBytes();
+            final compressed =
+                await thumbnailEncoder?.call(original) ?? original;
+            if (compressed.isEmpty || compressed.length > imageLimit) continue;
+            await temp.writeAsBytes(compressed, flush: true);
             if (!await target.exists()) await temp.rename(target.path);
           } finally {
             if (await temp.exists()) await temp.delete();
@@ -109,7 +115,9 @@ class WebDavPosterDiskCache {
           '${file.path}.${DateTime.now().microsecondsSinceEpoch}.part',
         );
         try {
-          await tmp.writeAsBytes(data, flush: true);
+          final compressed = await thumbnailEncoder?.call(data) ?? data;
+          if (compressed.isEmpty || compressed.length > imageLimit) return;
+          await tmp.writeAsBytes(compressed, flush: true);
           await tmp.rename(file.path);
         } finally {
           if (await tmp.exists()) await tmp.delete();

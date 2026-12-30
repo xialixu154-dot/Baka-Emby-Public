@@ -1,9 +1,47 @@
+import 'dart:convert';
 import 'package:baka/pages/media_library/webdav_detail_page.dart';
 import 'package:baka/storage/webdav_catalog.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('full poster only loads following explicit detail tap', (
+    tester,
+  ) async {
+    final title = WebDavTitle('movie', '测试电影', false);
+    final thumb = base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAgAAAAMCAIAAADQ/GvKAAAAFElEQVR4nGNkYPjPgA0wYRUd0RIANyIBFxljf6YAAAAASUVORK5CYII=',
+    );
+    var requested = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WebDavDetailPage(
+          title: title,
+          episodes: const [
+            WebDavEpisode('原片', 'https://fixture.test/movie.mkv', null, null),
+          ],
+          poster: Future.value(thumb),
+          onOriginalPoster: () async {
+            requested++;
+            return null;
+          },
+          onPlay: (_) {},
+          onDownload: (_) async {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(requested, 0);
+    await tester.tap(find.byKey(const ValueKey('webdav-detail-poster')));
+    await tester.pumpAndSettle();
+    expect(requested, 1);
+    expect(find.text('原图暂不可用，保留本地海报'), findsOneWidget);
+    expect(find.byType(Image), findsWidgets);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+    expect(requested, 1);
+  });
+
   testWidgets(
     'batch download keeps exact multi-season checks and waits for explicit queue',
     (tester) async {

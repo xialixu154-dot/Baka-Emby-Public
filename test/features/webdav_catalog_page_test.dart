@@ -236,7 +236,12 @@ void main() {
           lessThan(155),
         );
         expect(find.byTooltip('海报匹配设置'), findsOneWidget);
-        expect(find.byTooltip('一键复制 WebDAV 诊断'), findsOneWidget);
+        expect(find.byTooltip('更多操作'), findsOneWidget);
+        await tester.tap(find.byTooltip('更多操作'));
+        await tester.pumpAndSettle();
+        expect(find.text('一键复制 WebDAV 诊断'), findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
         expect(find.text('自动联网匹配海报'), findsNothing);
         expect(find.text('测试海报服务'), findsNothing);
         expect(find.text('重试海报'), findsNothing);
@@ -295,9 +300,15 @@ void main() {
         expect(find.byType(BottomSheet), findsNothing);
         navKey.currentState!.pop();
         await tester.pumpAndSettle();
-        expect(find.text('继续'), findsOneWidget);
+        expect(find.text('索引管理'), findsOneWidget);
         provider.scanGate = Completer<StorageDirectory>();
+        await tester.tap(find.text('索引管理'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(find.text('继续'), findsOneWidget);
         await tester.tap(find.text('继续'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
         await tester.pump();
         for (var i = 0; i < 20 && provider.directoryReads == 0; i++) {
           await tester.runAsync(
@@ -309,7 +320,7 @@ void main() {
         expect(find.text('暂停'), findsOneWidget);
         await tester.tap(find.text('暂停'));
         await tester.pump();
-        expect(find.text('继续'), findsOneWidget);
+        expect(find.text('索引管理'), findsOneWidget);
         expect(find.byType(LinearProgressIndicator), findsNothing);
         expect(find.byKey(const ValueKey('fixture-movie')), findsOneWidget);
         // Simulate going to Downloads immediately after pressing Pause.
@@ -349,7 +360,7 @@ void main() {
         );
         await tester.pump();
         expect(provider.directoryReads, 1);
-        expect(find.text('继续'), findsOneWidget);
+        expect(find.text('索引管理'), findsOneWidget);
         expect(find.byType(LinearProgressIndicator), findsNothing);
 
         // A route can also be disposed and rebuilt; the persisted cursor
@@ -367,14 +378,14 @@ void main() {
             ),
           ),
         );
-        for (var i = 0; i < 50 && find.text('继续').evaluate().isEmpty; i++) {
+        for (var i = 0; i < 50 && find.text('索引管理').evaluate().isEmpty; i++) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 30)),
           );
           await tester.pump(const Duration(milliseconds: 30));
         }
         expect(find.byKey(const ValueKey('fixture-movie')), findsOneWidget);
-        expect(find.text('继续'), findsOneWidget);
+        expect(find.text('索引管理'), findsOneWidget);
         await tester.pump(const Duration(seconds: 2));
         expect(reopened.directoryReads, 0);
         final saved = await tester.runAsync(() async {
@@ -398,7 +409,13 @@ void main() {
           saved['visited'],
           isNot(contains('https://fixture.test/dav/remaining/child')),
         );
+        await tester.tap(find.text('索引管理'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(find.text('继续'), findsOneWidget);
         await tester.tap(find.text('继续'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
         for (var i = 0; i < 30 && reopened.browsedPaths.isEmpty; i++) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 30)),
@@ -430,13 +447,20 @@ void main() {
             ),
           ),
         );
-        for (var i = 0; i < 50 && find.text('开始扫描').evaluate().isEmpty; i++) {
+        for (var i = 0; i < 50 && find.text('索引管理').evaluate().isEmpty; i++) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 30)),
           );
           await tester.pump(const Duration(milliseconds: 30));
         }
+        expect(find.text('索引管理'), findsOneWidget);
+        await tester.tap(find.text('索引管理'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
         expect(find.text('开始扫描'), findsOneWidget);
+        await tester.tap(find.text('关闭'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
         await tester.pump(const Duration(seconds: 3));
         expect(newProvider.directoryReads, 0);
         expect(tester.takeException(), isNull);

@@ -24,6 +24,7 @@ import 'package:baka/storage/webdav_poster_lookup.dart';
 import 'package:baka/storage/webdav_metadata_assist.dart';
 import 'package:baka/storage/webdav_metadata_options.dart';
 import 'package:baka/storage/webdav_poster_disk_cache.dart';
+import 'package:baka/storage/webdav_poster_thumbnail.dart';
 import 'package:baka/pages/media_library/webdav_metadata_settings.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:baka/storage/webdav_storage_provider.dart';
@@ -70,10 +71,9 @@ class _CatalogSession {
 
 class WebDavCatalogPageState extends State<WebDavCatalogPage>
     with WidgetsBindingObserver {
-  final _searchFocus = FocusNode();
-  final _searchController = TextEditingController();
+  bool _searchOpen = false;
   final _history = const WebDavHistoryStore();
-  void openSearch() => _searchFocus.requestFocus();
+  void openSearch() => unawaited(_showSearchHistory());
   late final _provider =
       widget.providerOverride ?? WebDavStorageProvider(widget.config);
   late final _key = sha256
@@ -362,6 +362,7 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
         legacyDirectory: legacy,
         byteLimit: null,
         fileLimit: null,
+        thumbnailEncoder: WebDavPosterThumbnail.encode,
       );
       unawaited(_disk!.migrateLegacy());
     } catch (_) {}
@@ -568,8 +569,6 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
     _artWaiting.clear();
     _provider.dispose();
     _posterLookup.dispose();
-    _searchFocus.dispose();
-    _searchController.dispose();
     super.dispose();
   }
 
@@ -1452,14 +1451,7 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
 
   Future<void> _submitSearch(String value) async {
     final term = value.trim();
-    _searchFocus.unfocus();
-    if (_query != term) setState(() => _query = term);
-    if (_searchController.text != term) {
-      _searchController.value = TextEditingValue(
-        text: term,
-        selection: TextSelection.collapsed(offset: term.length),
-      );
-    }
+    if (_query != term && mounted) setState(() => _query = term);
     try {
       await _history.recordSearch(_provider.routeScope, term);
     } catch (_) {
@@ -1467,65 +1459,115 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
     }
   }
 
+  // All input belongs to a second-level sheet, not the compact poster wall.
+  // Cancelling the sheet changes neither the current query nor its history.
   Future<void> _showSearchHistory() async {
+    if (_searchOpen || _loading || !mounted || _closed) return;
+    _searchOpen = true;
     final scope = _provider.routeScope;
-    _searchFocus.unfocus();
-    final selected = await showModalBottomSheet<String>(
-      context: context,
-      isScrollControlled: true,
-      builder: (ctx) => SafeArea(
-        child: StatefulBuilder(
-          builder: (ctx, refresh) {
-            final rows = _history.searches(scope);
-            return SizedBox(
-              height: MediaQuery.sizeOf(ctx).height * .55,
-              child: Column(
-                children: [
-                  ListTile(
-                    title: const Text('搜索历史'),
-                    trailing: TextButton(
-                      onPressed: rows.isEmpty
-                          ? null
-                          : () async {
-                              try {
-                                await _history.clearSearches(scope);
-                                if (ctx.mounted) refresh(() {});
-                              } catch (_) {}
-                            },
-                      child: const Text('清空'),
-                    ),
+    var draft = _query;
+    try {
+      final selected = await showModalBottomSheet<String>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        builder: (ctx) => SafeArea(
+          child: StatefulBuilder(
+            builder: (ctx, refresh) {
+              final rows = _history.searches(scope);
+              return SizedBox(
+                height: MediaQuery.sizeOf(ctx).height * .82,
+                child: Padding(
+                  padding: EdgeInsets.only(
+                    bottom: MediaQuery.viewInsetsOf(ctx).bottom,
                   ),
-                  Expanded(
-                    child: rows.isEmpty
-                        ? const Center(child: Text('暂无搜索历史'))
-                        : ListView.builder(
-                            itemCount: rows.length,
-                            itemBuilder: (_, i) => ListTile(
-                              leading: const Icon(Icons.history),
-                              title: Text(rows[i]),
-                              onTap: () => Navigator.pop(ctx, rows[i]),
-                              trailing: IconButton(
-                                tooltip: '删除搜索记录',
-                                icon: const Icon(Icons.close),
-                                onPressed: () async {
+                  child: ListView(
+                    children: [
+                      ListTile(
+                        title: const Text('搜索影视'),
+                        trailing: IconButton(
+                          tooltip: '关闭搜索',
+                          icon: const Icon(Icons.close),
+                          onPressed: () => Navigator.pop(ctx),
+                        ),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: TextFormField(
+                                initialValue: draft,
+                                onChanged: (value) => draft = value,
+                                textInputAction: TextInputAction.search,
+                                decoration: const InputDecoration(
+                                  hintText: '输入片名',
+                                  prefixIcon: Icon(Icons.search),
+                                ),
+                                onSubmitted: (term) => Navigator.pop(ctx, term),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: () => Navigator.pop(ctx, draft),
+                              child: const Text('搜索'),
+                            ),
+                          ],
+                        ),
+                      ),
+                      if (_query.isNotEmpty)
+                        TextButton(
+                          onPressed: () => Navigator.pop(ctx, ''),
+                          child: const Text('清除当前筛选'),
+                        ),
+                      ListTile(
+                        title: const Text('搜索历史'),
+                        trailing: TextButton(
+                          onPressed: rows.isEmpty
+                              ? null
+                              : () async {
                                   try {
-                                    await _history.removeSearch(scope, rows[i]);
+                                    await _history.clearSearches(scope);
                                     if (ctx.mounted) refresh(() {});
                                   } catch (_) {}
                                 },
-                              ),
+                          child: const Text('清空'),
+                        ),
+                      ),
+                      if (rows.isEmpty)
+                        const Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Center(child: Text('暂无搜索历史')),
+                        )
+                      else
+                        for (final row in rows)
+                          ListTile(
+                            leading: const Icon(Icons.history),
+                            title: Text(row),
+                            onTap: () => Navigator.pop(ctx, row),
+                            trailing: IconButton(
+                              tooltip: '删除搜索记录',
+                              icon: const Icon(Icons.close),
+                              onPressed: () async {
+                                try {
+                                  await _history.removeSearch(scope, row);
+                                  if (ctx.mounted) refresh(() {});
+                                } catch (_) {}
+                              },
                             ),
                           ),
+                    ],
                   ),
-                ],
-              ),
-            );
-          },
+                ),
+              );
+            },
+          ),
         ),
-      ),
-    );
-    if (mounted && selected != null && _provider.routeScope == scope)
-      await _submitSearch(selected);
+      );
+      if (mounted && selected != null && _provider.routeScope == scope)
+        await _submitSearch(selected);
+    } finally {
+      _searchOpen = false;
+    }
   }
 
   String _watchTime(int milliseconds) {
@@ -1537,7 +1579,6 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
 
   Future<void> _showWatchHistory() async {
     final scope = _provider.routeScope;
-    _searchFocus.unfocus();
     final selected = await showModalBottomSheet<WebDavWatchRecord>(
       context: context,
       isScrollControlled: true,
@@ -1763,6 +1804,35 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
     return result?.synopsis ?? cached;
   }
 
+  Future<Uint8List?> _detailOriginalArt(WebDavTitle t) async {
+    if (_closed || !_onlinePosters) return null;
+    final scope = _provider.routeScope;
+    final epoch = _artEpoch;
+    final manual = _readMatch(_manualKey(t));
+    try {
+      if (manual == null && t.poster != null) {
+        final bytes = await _provider.readSidecar(
+          t.poster!,
+          maxBytes: 2 * 1024 * 1024,
+        );
+        if (_currentArt(epoch) &&
+            scope == _provider.routeScope &&
+            await _validImage(bytes))
+          return bytes;
+      }
+    } catch (_) {}
+    final match = manual ?? _readMatch(_titleKey(t));
+    if (match == null || !_currentArt(epoch)) return null;
+    // Ask for the verified original provider image, not a newly guessed title.
+    final bytes = await _posterLookup.image(match.url);
+    return bytes != null &&
+            _currentArt(epoch) &&
+            scope == _provider.routeScope &&
+            await _validImage(bytes)
+        ? bytes
+        : null;
+  }
+
   void _choose(WebDavTitle t) {
     if (_query.trim().isNotEmpty) unawaited(_submitSearch(_query));
     final entries = t.orderedEpisodes
@@ -1801,6 +1871,7 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
           // Reuse the visible card artwork; the optional description uses
           // only a single verified ID request, never a directory rescan.
           poster: _images[_artKey(t)],
+          onOriginalPoster: () => _detailOriginalArt(t),
           synopsis: cachedSynopsis,
           synopsisFuture: synopsisFuture,
           onPlay: (episode) {
@@ -1946,59 +2017,34 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
               : null,
           onPressed: callback,
         );
-    final actions = <Widget>[
-      WebDavDiagnosticButton(compact: compact),
-      action('海报匹配设置', Icons.tune_rounded, _openMetadataSettings),
-      action(
-        '文件夹浏览',
-        Icons.folder_open_rounded,
-        () => NavigationService.push<void>(
-          context,
-          StorageBrowserPage(provider: WebDavStorageProvider(widget.config)),
-        ),
-      ),
-      action(
-        _catalog.errors > 0 ? '重试失败目录' : '检查新增（保留索引）',
-        Icons.refresh_rounded,
-        _running ||
-                _loading ||
-                _checkpointFailed ||
-                _session?.scanFlight != null
-            ? null
-            : () {
-                if (_catalog.errors > 0) {
-                  _catalog.retryFailed();
-                  _continueScan();
-                } else {
-                  _incremental();
-                }
-              },
-      ),
-    ];
     final theme = Theme.of(context);
-    final search = TextField(
-      focusNode: _searchFocus,
-      controller: _searchController,
-      textInputAction: TextInputAction.search,
-      decoration: InputDecoration(
-        prefixIcon: IconButton(
-          tooltip: '搜索历史',
-          icon: const Icon(Icons.history, size: 21),
-          onPressed: _showSearchHistory,
-        ),
-        prefixIconConstraints: const BoxConstraints(
-          minWidth: 40,
-          minHeight: 40,
-        ),
-        hintText: '搜索影视',
-        isDense: true,
-        contentPadding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+    final search = TextButton(
+      key: const ValueKey('webdav-open-search'),
+      onPressed: openSearch,
+      style: TextButton.styleFrom(
+        padding: const EdgeInsets.symmetric(horizontal: 6),
       ),
-      onChanged: (v) => setState(() => _query = v),
-      onSubmitted: _submitSearch,
+      child: Row(
+        children: [
+          const Icon(Icons.search, size: 20),
+          const SizedBox(width: 5),
+          Expanded(
+            child: Text(
+              _query.isEmpty ? '搜索影视' : _query,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        ],
+      ),
     );
-    void showScanDetails() {
-      showDialog<void>(
+    final canManageIndex =
+        !_running &&
+        !_loading &&
+        !_checkpointFailed &&
+        _session?.scanFlight == null;
+    Future<void> showScanDetails() async {
+      final choice = await showDialog<String>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Text('扫描详情'),
@@ -2009,6 +2055,31 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
                     : ''),
           ),
           actions: [
+            if (_checkpointFailed)
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, 'retry'),
+                child: const Text('重试索引'),
+              ),
+            if (canManageIndex && _catalog.pending.isNotEmpty)
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, 'continue'),
+                child: Text(_catalog.scanned == 0 ? '开始扫描' : '继续'),
+              ),
+            if (canManageIndex && _catalog.errors > 0)
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, 'failed'),
+                child: const Text('重试失败目录'),
+              ),
+            if (canManageIndex && _catalog.pending.isEmpty)
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, 'incremental'),
+                child: const Text('检查新增（保留索引）'),
+              ),
+            if (scanning)
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, 'pause'),
+                child: const Text('暂停'),
+              ),
             TextButton(
               onPressed: () => Navigator.pop(ctx),
               child: const Text('关闭'),
@@ -2016,15 +2087,83 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
           ],
         ),
       );
+      if (!mounted || _closed) return;
+      _visible =
+          TickerMode.of(context) && (ModalRoute.of(context)?.isCurrent ?? true);
+      switch (choice) {
+        case 'retry':
+          await _retryIndex();
+          break;
+        case 'continue':
+          await _continueScan();
+          break;
+        case 'failed':
+          if (!_running && !_checkpointFailed && _session?.scanFlight == null) {
+            _catalog.retryFailed();
+            await _continueScan();
+          }
+          break;
+        case 'incremental':
+          await _incremental();
+          break;
+        case 'pause':
+          await _setPaused(true);
+          break;
+      }
     }
+
+    final actions = <Widget>[
+      PopupMenuButton<String>(
+        tooltip: '历史记录',
+        padding: EdgeInsets.zero,
+        onSelected: (v) {
+          if (v == 'search') openSearch();
+          if (v == 'watch') unawaited(_showWatchHistory());
+        },
+        itemBuilder: (_) => const [
+          PopupMenuItem(value: 'search', child: Text('搜索历史')),
+          PopupMenuItem(value: 'watch', child: Text('观看记录')),
+        ],
+        child: const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 6, vertical: 10),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.history, size: 18),
+              SizedBox(width: 3),
+              Text('历史'),
+            ],
+          ),
+        ),
+      ),
+      action('海报匹配设置', Icons.tune_rounded, _openMetadataSettings),
+      PopupMenuButton<String>(
+        tooltip: '更多操作',
+        icon: const Icon(Icons.more_vert),
+        onSelected: (v) {
+          if (v == 'diagnostic')
+            unawaited(WebDavDiagnosticButton.copy(context));
+          if (v == 'folder')
+            NavigationService.push<void>(
+              context,
+              StorageBrowserPage(
+                provider: WebDavStorageProvider(widget.config),
+              ),
+            );
+          if (v == 'index') unawaited(showScanDetails());
+        },
+        itemBuilder: (_) => const [
+          PopupMenuItem(value: 'folder', child: Text('文件夹浏览')),
+          PopupMenuItem(value: 'index', child: Text('索引管理')),
+          PopupMenuItem(value: 'diagnostic', child: Text('一键复制 WebDAV 诊断')),
+        ],
+      ),
+    ];
 
     return Scaffold(
       appBar: widget.inHome
           ? null
-          : AppBar(
-              title: Text(widget.config.name + ' · 影视墙'),
-              actions: actions,
-            ),
+          : AppBar(title: Text(widget.config.name + ' · 影视墙')),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : Column(
@@ -2037,7 +2176,7 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
                       Row(
                         children: [
                           Expanded(child: search),
-                          if (compact) ...actions,
+                          ...actions,
                         ],
                       ),
                       Padding(
@@ -2072,11 +2211,6 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
                                   ? Icons.filter_alt_rounded
                                   : Icons.filter_alt_outlined,
                               _showFacetFilter,
-                            ),
-                            action(
-                              '观看记录',
-                              Icons.watch_later_outlined,
-                              _showWatchHistory,
                             ),
                             Flexible(
                               flex: 3,
@@ -2117,35 +2251,19 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
                               ),
                             ),
                           ),
-                          if (_checkpointFailed)
-                            TextButton(
-                              onPressed: _retryIndex,
-                              child: const Text('重试索引'),
-                            )
-                          else if (_running || _catalog.pending.isNotEmpty)
-                            TextButton(
-                              style: TextButton.styleFrom(
-                                minimumSize: const Size(44, 32),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                ),
-                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                          TextButton(
+                            style: TextButton.styleFrom(
+                              minimumSize: const Size(44, 32),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
                               ),
-                              onPressed: scanning
-                                  ? () => _setPaused(true)
-                                  : (_running ||
-                                        _checkpointFailed ||
-                                        _session?.scanFlight != null)
-                                  ? null
-                                  : _continueScan,
-                              child: Text(
-                                scanning
-                                    ? '暂停'
-                                    : _catalog.scanned == 0
-                                    ? '开始扫描'
-                                    : '继续',
-                              ),
+                              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                             ),
+                            onPressed: scanning
+                                ? () => _setPaused(true)
+                                : showScanDetails,
+                            child: Text(scanning ? '暂停' : '索引管理'),
+                          ),
                         ],
                       ),
                     ],

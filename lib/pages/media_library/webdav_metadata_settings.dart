@@ -61,7 +61,7 @@ Future<WebDavMetadataOptions?> showWebDavMetadataSettings(
                   ],
                 ),
                 const Text('测试与重试使用已保存的 API 配置。'),
-                const Text('已获取的有效海报持久保存，正常扫描、重启或升级不会自动清理；海报会占用本机储存空间。'),
+                const Text('已获取的海报以清晰缩略图持久保存，重启和升级不会自动清理；详情页点海报可按需查看原图。'),
                 const Divider(),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,

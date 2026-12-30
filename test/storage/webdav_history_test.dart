@@ -201,7 +201,11 @@ void main() {
               .height,
           lessThan(135),
         );
+        expect(find.byType(TextField), findsNothing);
+        await tester.tap(find.byKey(const ValueKey('webdav-open-search')));
+        await tester.pumpAndSettle();
         final search = find.byType(TextField);
+        expect(find.text('搜索历史'), findsOneWidget);
         await tester.enterText(search, '星');
         await tester.pump();
         expect(store.searches(provider.routeScope), isEmpty);
@@ -212,13 +216,21 @@ void main() {
         );
         await tester.pump();
         expect(store.searches(provider.routeScope), ['星际']);
-        await tester.enterText(search, '无结果');
-        await tester.tap(find.byTooltip('搜索历史'));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('星际'));
+        await tester.tap(find.byKey(const ValueKey('webdav-open-search')));
+        await tester.pumpAndSettle();
+        await tester.enterText(search, '无结果');
+        await tester.tap(
+          find.descendant(
+            of: find.byType(BottomSheet),
+            matching: find.text('星际'),
+          ),
+        );
         await tester.pumpAndSettle();
         expect(find.byKey(ValueKey(title.key)), findsOneWidget);
-        await tester.tap(find.byTooltip('观看记录'));
+        await tester.tap(find.byTooltip('历史记录'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('观看记录'));
         await tester.pumpAndSettle();
         expect(find.textContaining('02:00 / 10:00'), findsOneWidget);
         expect(find.textContaining('季 2 · 集 3'), findsOneWidget);

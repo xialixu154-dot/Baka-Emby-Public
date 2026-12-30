@@ -13,6 +13,7 @@ class WebDavDetailPage extends StatefulWidget {
     required this.onDownload,
     this.resume,
     this.poster,
+    this.onOriginalPoster,
     this.synopsis,
     this.synopsisFuture,
   });
@@ -21,6 +22,7 @@ class WebDavDetailPage extends StatefulWidget {
   final List<WebDavEpisode> episodes;
   final WebDavEpisode? resume;
   final Future<Uint8List?>? poster;
+  final Future<Uint8List?> Function()? onOriginalPoster;
   final String? synopsis;
   final Future<String?>? synopsisFuture;
   final void Function(WebDavEpisode) onPlay;
@@ -50,6 +52,46 @@ class _WebDavDetailPageState extends State<WebDavDetailPage> {
       : entry.season == null
       ? '第 ${entry.episode} 集'
       : '第 ${entry.season} 季 · 第 ${entry.episode} 集';
+
+  Future<void> _showOriginalPoster(Uint8List? thumbnail) async {
+    final action = widget.onOriginalPoster;
+    if (action == null) return;
+    final image = action();
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('影片海报'),
+        content: FutureBuilder<Uint8List?>(
+          future: image,
+          builder: (_, snapshot) {
+            final bytes = snapshot.data ?? thumbnail;
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (bytes != null)
+                  SizedBox(
+                    height: MediaQuery.sizeOf(ctx).height * .48,
+                    child: Image.memory(bytes, fit: BoxFit.contain),
+                  )
+                else
+                  const Icon(Icons.movie_outlined, size: 64),
+                if (snapshot.connectionState != ConnectionState.done)
+                  const LinearProgressIndicator()
+                else if (snapshot.data == null)
+                  const Text('原图暂不可用，保留本地海报'),
+              ],
+            );
+          },
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+  }
 
   Future<void> _selectEpisode() async {
     final selected = await showModalBottomSheet<WebDavEpisode>(
@@ -143,13 +185,19 @@ class _WebDavDetailPageState extends State<WebDavDetailPage> {
                       borderRadius: BorderRadius.circular(9),
                       child: FutureBuilder<Uint8List?>(
                         future: widget.poster,
-                        builder: (_, snapshot) => snapshot.data == null
-                            ? fallback
-                            : Image.memory(
-                                snapshot.data!,
-                                fit: BoxFit.cover,
-                                errorBuilder: (_, __, ___) => fallback,
-                              ),
+                        builder: (_, snapshot) => GestureDetector(
+                          key: const ValueKey('webdav-detail-poster'),
+                          onTap: widget.onOriginalPoster == null
+                              ? null
+                              : () => _showOriginalPoster(snapshot.data),
+                          child: snapshot.data == null
+                              ? fallback
+                              : Image.memory(
+                                  snapshot.data!,
+                                  fit: BoxFit.cover,
+                                  errorBuilder: (_, __, ___) => fallback,
+                                ),
+                        ),
                       ),
                     ),
                   ),
