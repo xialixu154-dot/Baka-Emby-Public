@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:baka/core/network_service.dart';
+import 'package:baka/services/media/media_facets.dart';
 import 'package:baka/storage/webdav_metadata_assist.dart';
 import 'package:dio/dio.dart';
 
@@ -16,9 +17,11 @@ class PosterMatch {
     this.imdb,
     this.tmdb,
     this.synopsis,
+    this.facets,
   });
   final String url, source, id;
   final String? title, year, imdb, tmdb, synopsis;
+  final MediaFacets? facets;
   static String? cleanSynopsis(Object? value) {
     if (value is! String) return null;
     final text = value.trim();
@@ -35,6 +38,7 @@ class PosterMatch {
     'imdb': imdb,
     'tmdb': tmdb,
     if (synopsis != null) 'synopsis': synopsis,
+    if (facets?.hasMetadata == true) 'facets': facets!.toJson(),
   };
   factory PosterMatch.fromJson(Map v) => PosterMatch(
     v['url'] as String,
@@ -45,6 +49,7 @@ class PosterMatch {
     imdb: v['imdb'] as String?,
     tmdb: v['tmdb'] as String?,
     synopsis: cleanSynopsis(v['synopsis']),
+    facets: MediaFacets.fromJson(v['facets']),
   );
   String? get verifiedImdb {
     final value = imdb ?? (source == 'Cinemeta' ? id : null);
@@ -208,6 +213,9 @@ class WebDavPosterLookup {
         year: yearOf(item['releaseInfo'] ?? item['year']),
         imdb: id,
         synopsis: PosterMatch.cleanSynopsis(item['description']),
+        facets: item['genres'] is List
+            ? MediaFacets(genreNames: item['genres'] as List)
+            : null,
       );
     }
     return matches.length == 1 ? matches.values.single : null;
@@ -558,6 +566,7 @@ class WebDavPosterLookup {
         tmdb: id,
         imdb: validImdbId(imdb) ? imdb : null,
         synopsis: PosterMatch.cleanSynopsis(row['overview']),
+        facets: MediaFacets.fromTmdb(row),
       );
     }
     return matches.length == 1 ? matches.values.single : null;
@@ -571,13 +580,26 @@ class WebDavPosterLookup {
     String? year,
     String? imdb,
     String? tmdb,
+  }) async => (await verifiedDetails(
+    series: series,
+    title: title,
+    year: year,
+    imdb: imdb,
+    tmdb: tmdb,
+  ))?.synopsis;
+
+  Future<PosterMatch?> verifiedDetails({
+    required bool series,
+    required String title,
+    String? year,
+    String? imdb,
+    String? tmdb,
   }) async {
     if (tmdbToken?.isNotEmpty != true ||
         (!validTmdbId(tmdb) && !validImdbId(imdb)))
       return null;
     try {
-      final result = await _tmdb(title, series, year, imdb, tmdb);
-      return result?.synopsis;
+      return await _tmdb(title, series, year, imdb, tmdb);
     } catch (_) {
       return null;
     }
@@ -635,6 +657,7 @@ class WebDavPosterLookup {
         tmdb: match.tmdb,
         imdb: imdb,
         synopsis: match.synopsis,
+        facets: match.facets,
       );
     }
     final result = await get('/search/$mode', {
@@ -792,6 +815,7 @@ class WebDavPosterLookup {
       tmdb: series.verifiedTmdb,
       synopsis:
           PosterMatch.cleanSynopsis(season['overview']) ?? series.synopsis,
+      facets: series.facets,
     );
   }
 

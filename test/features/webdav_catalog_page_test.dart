@@ -1,3 +1,4 @@
+import 'package:baka/services/media/media_facets.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -121,6 +122,10 @@ void main() {
                 year: '2014',
                 imdb: 'tt0816692',
                 verifiedImdb: true,
+                facets: MediaFacets(
+                  genreNames: ['纪录片'],
+                  productionCountries: ['US'],
+                ),
               )
               ..episodes.add(
                 const WebDavEpisode(
@@ -218,6 +223,20 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('fixture-movie')), findsOneWidget);
         expect(tester.takeException(), isNull);
+        await tester.tap(find.byTooltip('高级筛选'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('动画'));
+        await tester.tap(find.text('应用筛选'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('fixture-movie')), findsNothing);
+        expect(provider.directoryReads, 0);
+        await tester.tap(find.byTooltip('高级筛选（已启用）'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('重置'));
+        await tester.tap(find.text('应用筛选'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('fixture-movie')), findsOneWidget);
+        expect(provider.directoryReads, 0);
         await tester.tap(find.byKey(const ValueKey('fixture-movie')));
         await tester.pumpAndSettle();
         expect(played, isEmpty);

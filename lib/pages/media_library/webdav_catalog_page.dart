@@ -6,6 +6,8 @@ import 'dart:ui' as ui;
 
 import 'package:baka/app/navigation.dart';
 import 'package:baka/pages/media_library/webdav_detail_page.dart';
+import 'package:baka/pages/media_library/media_facet_sheet.dart';
+import 'package:baka/services/media/media_facets.dart';
 import 'package:baka/models/bgm.dart';
 import 'package:baka/services/download/download_manager.dart';
 import 'package:baka/services/source/source_repository.dart';
@@ -120,6 +122,8 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
   bool _loading = true, _running = false, _pause = true, _closed = false;
   String _query = '';
   int _filter = 0;
+  MediaFacetFilter _facetFilter = const MediaFacetFilter();
+  MediaFacetFilter? _sortedFacetFilter;
   List<WebDavTitle> _visibleCards = const [];
   WebDavCatalog? _sortedCatalog;
   int _sortedRevision = -1, _sortedFiles = -1, _sortedFilter = -1;
@@ -635,6 +639,7 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
     bool manual = false,
   }) {
     final before = (
+      t.facets,
       t.imdb,
       t.tmdb,
       t.metadataTitle,
@@ -643,6 +648,7 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
       t.verifiedTmdb,
     );
     if (manual) {
+      t.facets = match.facets;
       t.imdb = match.verifiedImdb;
       t.verifiedImdb = t.imdb != null;
       t.tmdb = match.verifiedTmdb;
@@ -651,6 +657,15 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
         t.metadataTitle = match.title;
       if (match.year != null) t.year = match.year;
     } else {
+      // Facets belong to the same verified identity, not just a similar title.
+      final identityCompatible =
+          !(t.verifiedImdb &&
+              match.verifiedImdb != null &&
+              t.imdb != match.verifiedImdb) &&
+          !(t.verifiedTmdb &&
+              match.verifiedTmdb != null &&
+              t.tmdb != match.verifiedTmdb);
+      if (identityCompatible) t.enrichFacets(match.facets);
       // If a trusted NFO id already exists, don't overwrite it with inferred metadata.
       if (!t.verifiedImdb &&
           match.verifiedImdb != null &&
@@ -672,6 +687,7 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
     }
     if (before !=
         (
+          t.facets,
           t.imdb,
           t.tmdb,
           t.metadataTitle,
@@ -679,7 +695,7 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
           t.verifiedImdb,
           t.verifiedTmdb,
         )) {
-      _catalog.noteMetadataChanged(t);
+      _catalog.noteMetadataChanged(t, facetsChanged: true);
       _scheduleSave();
       _scheduleUiRefresh();
     }
@@ -1095,7 +1111,8 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
           t.verifiedTmdb = previous['verifiedTmdb'] == true;
           t.metadataTitle = previous['title'] as String?;
           t.year = previous['year'] as String?;
-          _catalog.noteMetadataChanged(t);
+          t.facets = MediaFacets.fromJson(previous['facets']);
+          _catalog.noteMetadataChanged(t, facetsChanged: true);
           _scheduleSave();
         }
       } catch (_) {}
@@ -1275,6 +1292,7 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
                 'verifiedTmdb': t.verifiedTmdb,
                 'title': t.metadataTitle,
                 'year': t.year,
+                if (t.facets?.hasMetadata == true) 'facets': t.facets!.toJson(),
               },
         }),
       );
@@ -1584,14 +1602,15 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
   Future<String?> _detailSynopsis(WebDavTitle t) async {
     final cached =
         (_readMatch(_manualKey(t)) ?? _readMatch(_titleKey(t)))?.synopsis;
-    if (cached?.trim().isNotEmpty == true) return cached;
+    if (cached?.trim().isNotEmpty == true && t.facets?.hasMetadata == true)
+      return cached;
     if (!_onlinePosters || _posterLookup.tmdbToken?.isNotEmpty != true)
-      return null;
+      return cached;
     final imdb = t.verifiedImdb ? t.imdb : null;
     final tmdb = t.verifiedTmdb ? t.tmdb : null;
     if (!WebDavPosterLookup.validTmdbId(tmdb) &&
         !WebDavPosterLookup.validImdbId(imdb))
-      return null;
+      return cached;
     final key =
         'synopsis:v1:${t.series ? "series" : "movie"}:${tmdb ?? ""}:${imdb ?? ""}';
     try {
@@ -1600,17 +1619,22 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
         final value = jsonDecode(saved);
         if (value is Map) {
           final text = PosterMatch.cleanSynopsis(value['text']);
-          if (text != null) return text;
+          if (t.enrichFacets(MediaFacets.fromJson(value['facets']))) {
+            _catalog.noteMetadataChanged(t, facetsChanged: true);
+            _scheduleSave();
+            _scheduleUiRefresh();
+          }
+          if (text != null && t.facets?.hasMetadata == true) return text;
           final time = value['at'];
           if (time is int &&
               DateTime.now().millisecondsSinceEpoch - time < 300000)
-            return null;
+            return text ?? cached;
         }
       }
     } catch (_) {}
     final scope = _provider.routeScope;
     final lookup = _posterLookup;
-    final result = await lookup.verifiedSynopsis(
+    final result = await lookup.verifiedDetails(
       series: t.series,
       title: t.metadataTitle ?? t.title,
       year: t.year,
@@ -1621,16 +1645,28 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
         scope != _provider.routeScope ||
         !identical(lookup, _posterLookup))
       return null;
+    if (result != null &&
+        (imdb == null || result.verifiedImdb == imdb) &&
+        (tmdb == null || result.verifiedTmdb == tmdb) &&
+        imdb == (t.verifiedImdb ? t.imdb : null) &&
+        tmdb == (t.verifiedTmdb ? t.tmdb : null) &&
+        t.enrichFacets(result.facets)) {
+      _catalog.noteMetadataChanged(t, facetsChanged: true);
+      _scheduleSave();
+      _scheduleUiRefresh();
+    }
     try {
       await _posterCache?.put(
         key,
         jsonEncode({
-          'text': result,
+          'text': result?.synopsis ?? cached,
+          if (result?.facets?.hasMetadata == true)
+            'facets': result!.facets!.toJson(),
           'at': DateTime.now().millisecondsSinceEpoch,
         }),
       );
     } catch (_) {}
-    return result;
+    return result?.synopsis ?? cached;
   }
 
   void _choose(WebDavTitle t) {
@@ -1658,7 +1694,10 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
     final scope = _provider.routeScope;
     final cachedSynopsis =
         (_readMatch(_manualKey(t)) ?? _readMatch(_titleKey(t)))?.synopsis;
-    final synopsisFuture = cachedSynopsis == null ? _detailSynopsis(t) : null;
+    final synopsisFuture =
+        cachedSynopsis == null || t.facets?.hasMetadata != true
+        ? _detailSynopsis(t)
+        : null;
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => WebDavDetailPage(
@@ -1713,22 +1752,51 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
     );
   }
 
+  Future<void> _showFacetFilter() async {
+    final countries = <String>{}, genres = <String>{};
+    final decades = <int>{};
+    for (final title in _catalog.titles.values) {
+      final facet = title.filterFacets;
+      countries.addAll(facet.countryCodes);
+      genres.addAll(facet.genres);
+      if (facet.decade != null) decades.add(facet.decade!);
+    }
+    final countryOptions = countries.toList()
+      ..sort((a, b) => mediaCountryLabel(a).compareTo(mediaCountryLabel(b)));
+    final genreOptions = genres.toList()..sort();
+    final decadeOptions = decades.toList()..sort((a, b) => b.compareTo(a));
+    final selected = await showModalBottomSheet<MediaFacetFilter>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => MediaFacetSheet(
+        initial: _facetFilter,
+        countries: countryOptions,
+        genres: genreOptions,
+        decades: decadeOptions,
+      ),
+    );
+    if (mounted && selected != null) setState(() => _facetFilter = selected);
+  }
+
   List<WebDavTitle> _cards() {
     if (_scrolling &&
         identical(_sortedCatalog, _catalog) &&
         _sortedFilter == _filter &&
+        identical(_sortedFacetFilter, _facetFilter) &&
         _sortedQuery == _query)
       return _visibleCards;
     if (identical(_sortedCatalog, _catalog) &&
         _sortedRevision == _catalog.titleRevision &&
         _sortedFiles == _catalog.fileCount &&
         _sortedFilter == _filter &&
+        identical(_sortedFacetFilter, _facetFilter) &&
         _sortedQuery == _query)
       return _visibleCards;
     _sortedCatalog = _catalog;
     _sortedRevision = _catalog.titleRevision;
     _sortedFiles = _catalog.fileCount;
     _sortedFilter = _filter;
+    _sortedFacetFilter = _facetFilter;
     _sortedQuery = _query;
     final query = _query.toLowerCase().trim();
     _visibleCards = _catalog.sortedTitles
@@ -1737,6 +1805,7 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
               (_filter == 0 ||
                   (_filter == 1 && !t.series) ||
                   (_filter == 2 && t.series)) &&
+              (!_facetFilter.active || _facetFilter.matches(t.filterFacets)) &&
               (t.title.toLowerCase().contains(query) ||
                   (t.metadataTitle?.toLowerCase().contains(query) ?? false)),
         )
@@ -1904,6 +1973,13 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
                               ),
                             const Spacer(),
                             action(
+                              _facetFilter.active ? '高级筛选（已启用）' : '高级筛选',
+                              _facetFilter.active
+                                  ? Icons.filter_alt_rounded
+                                  : Icons.filter_alt_outlined,
+                              _showFacetFilter,
+                            ),
+                            action(
                               '观看记录',
                               Icons.watch_later_outlined,
                               _showWatchHistory,
@@ -1911,7 +1987,9 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
                             Flexible(
                               flex: 3,
                               child: Text(
-                                '${_catalog.titles.length} 部影视',
+                                _facetFilter.active
+                                    ? '${cards.length} 部影视'
+                                    : '${_catalog.titles.length} 部影视',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 textAlign: TextAlign.end,

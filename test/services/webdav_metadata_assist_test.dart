@@ -129,6 +129,13 @@ class MetadataFixture implements HttpClientAdapter {
         'release_date': '2014-11-07',
         'poster_path': '/real.jpg',
         'overview': '经验证的测试简介',
+        'genres': [
+          {'name': '纪录片'},
+        ],
+        'production_countries': [
+          {'iso_3166_1': 'US'},
+        ],
+        'origin_country': ['JP'],
         'adult': false,
         'external_ids': {'imdb_id': 'tt0816692'},
         if (tmdbAlias)
@@ -437,6 +444,8 @@ void main() {
         year: '2014',
       );
       expect(match?.verifiedTmdb, '123');
+      expect(match?.facets?.countryCodes, {'US'});
+      expect(match?.facets?.genres, {'纪录片'});
       expect(match?.verifiedImdb, 'tt0816692');
       expect(f.requests.any((r) => r.uri.path == '/3/movie/123'), isTrue);
       expect(await lookup.image(match!.url), [1, 2, 3]);

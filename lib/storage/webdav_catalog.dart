@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:isolate';
 
 import 'package:baka/storage/storage_provider.dart';
+import 'package:baka/services/media/media_facets.dart';
 import 'package:baka/storage/webdav_storage_provider.dart';
 import 'package:xml/xml.dart';
 
@@ -37,11 +38,34 @@ class WebDavTitle {
     this.language,
     this.verifiedImdb = false,
     this.verifiedTmdb = false,
+    this.facets,
   });
   final String key, title;
   final bool series;
   String? poster, year, imdb, tmdb, metadataTitle, language;
   bool verifiedImdb, verifiedTmdb;
+  MediaFacets? facets;
+  MediaFacets? _resolvedFacets;
+  MediaFacets? _resolvedSource;
+  String? _resolvedYear;
+  MediaFacets get filterFacets {
+    if (_resolvedFacets == null ||
+        !identical(_resolvedSource, facets) ||
+        _resolvedYear != year) {
+      _resolvedSource = facets;
+      _resolvedYear = year;
+      _resolvedFacets = facets?.withYear(year) ?? MediaFacets(year: year);
+    }
+    return _resolvedFacets!;
+  }
+
+  bool enrichFacets(MediaFacets? next) {
+    if (next == null || !next.hasMetadata) return false;
+    final prior = facets;
+    facets = prior?.mergeMissing(next) ?? next;
+    return !identical(prior, facets);
+  }
+
   final List<WebDavEpisode> episodes = [];
   List<WebDavEpisode> get orderedEpisodes => List.of(episodes)
     ..sort((a, b) {
@@ -61,6 +85,7 @@ class WebDavTitle {
     'language': language,
     if (verifiedImdb) 'verifiedImdb': true,
     if (verifiedTmdb) 'verifiedTmdb': true,
+    if (facets?.hasMetadata == true) 'facets': facets!.toJson(),
     'episodes': episodes.map((e) => e.toJson()).toList(),
   };
   factory WebDavTitle.fromJson(Map v) =>
@@ -76,6 +101,7 @@ class WebDavTitle {
           language: v['language'] as String?,
           verifiedImdb: v['verifiedImdb'] == true,
           verifiedTmdb: v['verifiedTmdb'] == true,
+          facets: MediaFacets.fromJson(v['facets']),
         )
         ..episodes.addAll(
           (v['episodes'] as List).map((e) => WebDavEpisode.fromJson(e as Map)),
@@ -93,10 +119,12 @@ class CatalogFolder {
     this.tmdb,
     this.language,
     this.refresh = false,
+    this.facets,
   });
   final String path;
   final String? show, title, poster, year, imdb, tmdb, language;
   final bool refresh;
+  final MediaFacets? facets;
   Map<String, dynamic> toJson() => {
     'path': path,
     'show': show,
@@ -107,6 +135,7 @@ class CatalogFolder {
     'tmdb': tmdb,
     'language': language,
     if (refresh) 'refresh': true,
+    if (facets?.hasMetadata == true) 'facets': facets!.toJson(),
   };
   factory CatalogFolder.fromJson(Map v) => CatalogFolder(
     v['path'] as String,
@@ -118,6 +147,7 @@ class CatalogFolder {
     tmdb: v['tmdb'] as String?,
     language: v['language'] as String?,
     refresh: v['refresh'] == true,
+    facets: MediaFacets.fromJson(v['facets']),
   );
 }
 
@@ -138,7 +168,7 @@ class WebDavCatalog {
   });
   int titleRevision = 0;
   Iterable<WebDavTitle> get sortedTitles => _ordered.values;
-  void noteMetadataChanged(WebDavTitle title) {
+  void noteMetadataChanged(WebDavTitle title, {bool facetsChanged = false}) {
     final nextKey = (
       -(title.poster != null ? 4 : 0) -
           (title.imdb != null || title.tmdb != null ? 2 : 0) -
@@ -147,7 +177,10 @@ class WebDavCatalog {
       title.key,
     );
     final old = _sortKeys[title.key];
-    if (old == nextKey) return;
+    if (old == nextKey) {
+      if (facetsChanged) titleRevision++;
+      return;
+    }
     if (old != null) _ordered.remove(old);
     _ordered[nextKey] = title;
     _sortKeys[title.key] = nextKey;
@@ -212,6 +245,7 @@ class WebDavCatalog {
       t.language,
       t.verifiedImdb,
       t.verifiedTmdb,
+      t.facets,
     );
     final cleaned = normalTitle(t.title);
     if (titleUsable(cleaned) && cleaned != t.title) t.metadataTitle ??= cleaned;
@@ -238,6 +272,7 @@ class WebDavCatalog {
               !(t.verifiedImdb && meta.imdb != null && t.imdb != meta.imdb) &&
               !(t.verifiedTmdb && meta.tmdb != null && t.tmdb != meta.tmdb)) {
             _applyVerifiedIds(t, meta.imdb, meta.tmdb);
+            t.enrichFacets(meta.facets);
             t.year ??= meta.year;
             t.language ??= meta.language;
             if (meta.title != null && titleUsable(meta.title!))
@@ -280,8 +315,9 @@ class WebDavCatalog {
           t.language,
           t.verifiedImdb,
           t.verifiedTmdb,
+          t.facets,
         );
-    if (changed) noteMetadataChanged(t);
+    if (changed) noteMetadataChanged(t, facetsChanged: true);
     return changed;
   }
 
@@ -539,8 +575,9 @@ class WebDavCatalog {
           '',
         )
         .trim();
-    final year = RegExp(r'[\s(\[（【]+(19\d{2}|20\d{2})[\s)\]）】]*$')
-        .firstMatch(value);
+    final year = RegExp(
+      r'[\s(\[（【]+(19\d{2}|20\d{2})[\s)\]）】]*$',
+    ).firstMatch(value);
     if (year != null && year.start > 0)
       value = value.substring(0, year.start).trim();
     return value;
@@ -601,6 +638,7 @@ class WebDavCatalog {
     String? imdb,
     String? tmdb,
     String? language,
+    MediaFacets? facets,
   })
   parseNfo(String source) {
     final root = XmlDocument.parse(source).rootElement;
@@ -621,7 +659,13 @@ class WebDavCatalog {
     final tmdb = unique('tmdb');
     final year = field('year') ?? field('premiered')?.split('-').first;
     final language = field('language');
+    final facets = MediaFacets(
+      genreNames: root.findElements('genre').map((e) => e.innerText),
+      explicitCategories: root.findElements('tag').map((e) => e.innerText),
+      productionCountries: root.findElements('country').map((e) => e.innerText),
+    );
     return (
+      facets: facets.hasMetadata ? facets : null,
       imdb: imdb == null
           ? null
           : _imdbId.firstMatch(imdb)?.group(0)?.toLowerCase(),
@@ -676,6 +720,7 @@ class WebDavCatalog {
         tmdb = f.tmdb,
         language = f.language;
     var show = f.show;
+    var facets = f.facets;
     final poster = f.poster ?? _poster(side);
     if (preferred != null) {
       try {
@@ -691,6 +736,7 @@ class WebDavCatalog {
           imdb = nfo.imdb ?? imdb;
           tmdb = nfo.tmdb ?? tmdb;
           language = nfo.language ?? language;
+          facets = nfo.facets ?? facets;
           if (nfo.series) show = f.path;
         }
       } catch (_) {}
@@ -719,6 +765,9 @@ class WebDavCatalog {
             show: show ?? (season != null ? seriesParent : null),
             title: show != null ? title ?? folder : null,
             refresh: f.refresh,
+            facets: show != null || _standaloneSeason(d.name) != null
+                ? facets
+                : null,
             poster: show != null || _standaloneSeason(d.name) != null
                 ? poster
                 : null,
@@ -742,16 +791,21 @@ class WebDavCatalog {
       if (isJunk(raw)) continue;
       final known = _knownMedia[video.path];
       if (known != null) {
+        var facetsChanged = false;
         if ((known.series && (show != null || season != null)) ||
             (!known.series && show == null && videos.length == 1)) {
           _applyVerifiedIds(known, imdb, tmdb);
           known.year ??= year;
           known.language ??= language;
+          if (!(known.verifiedImdb && imdb != null && known.imdb != imdb) &&
+              !(known.verifiedTmdb && tmdb != null && known.tmdb != tmdb)) {
+            facetsChanged = known.enrichFacets(facets);
+          }
           known.poster ??= known.series
               ? poster
               : _poster(side, video: raw, folder: videos.length == 1);
         }
-        noteMetadataChanged(known);
+        noteMetadataChanged(known, facetsChanged: facetsChanged);
         continue;
       }
       final numbered = _numbered.firstMatch(raw);
@@ -803,13 +857,20 @@ class WebDavCatalog {
             verifiedImdb: workImdb != null,
             verifiedTmdb: workTmdb != null,
             language: language,
+            facets: facets,
           ),
         );
         t.poster ??= poster;
         t.year ??= year;
         _applyVerifiedIds(t, workImdb, workTmdb);
         t.language ??= language;
-        noteMetadataChanged(t);
+        final identityCompatible =
+            !(t.verifiedImdb && workImdb != null && t.imdb != workImdb) &&
+            !(t.verifiedTmdb && workTmdb != null && t.tmdb != workTmdb);
+        noteMetadataChanged(
+          t,
+          facetsChanged: identityCompatible && t.enrichFacets(facets),
+        );
         final s = se != null ? int.tryParse(se.group(2)!) : season ?? 1;
         final e = se != null
             ? int.tryParse(se.group(3)!)
@@ -838,6 +899,7 @@ class WebDavCatalog {
           }
         }
         var movieYear = videos.length == 1 ? year : null;
+        var movieFacets = videos.length == 1 ? facets : null;
         String? movieTmdb =
             tmdb ??
             _tmdbId.firstMatch(raw)?.group(1) ??
@@ -865,6 +927,7 @@ class WebDavCatalog {
               movieImdb = nfo.imdb ?? movieImdb;
               movieTmdb = nfo.tmdb ?? movieTmdb;
               movieLanguage = nfo.language ?? movieLanguage;
+              movieFacets = nfo.facets ?? movieFacets;
             }
           } catch (_) {}
         }
@@ -891,6 +954,7 @@ class WebDavCatalog {
             verifiedImdb: movieImdb != null,
             verifiedTmdb: movieTmdb != null,
             language: movieLanguage,
+            facets: movieFacets,
           ),
         );
         _applyVerifiedIds(t, movieImdb, movieTmdb);
