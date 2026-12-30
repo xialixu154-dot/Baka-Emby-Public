@@ -92,6 +92,67 @@ void main() {
   );
 
   test(
+    '400000 files with long paths restore all works and completed cursor',
+    () async {
+      final dir = await Directory.systemTemp.createTemp('baka-400k');
+      addTearDown(() => dir.delete(recursive: true));
+      final catalog = WebDavCatalog(root)
+        ..pending.clear()
+        ..visited.add(root);
+      final segment = List.filled(12, 'Archive.Collection.2026').join('.');
+      for (var i = 0; i < 400000; i++) {
+        final group = i ~/ 6;
+        final series = group.isEven;
+        final key = 'fixture:$group';
+        final title = catalog.titles.putIfAbsent(
+          key,
+          () => WebDavTitle(key, 'Fixture work $group', series, year: '2026'),
+        );
+        final name = 'file-$i.mkv';
+        title.episodes.add(
+          WebDavEpisode(
+            name,
+            '$root/$segment/group$group/season-1/$name',
+            1,
+            i % 6 + 1,
+          ),
+        );
+      }
+      for (final title in catalog.titles.values) {
+        catalog.noteMetadataChanged(title);
+      }
+      catalog.fileCount = 400000;
+      // The fixture crosses the old 128 MiB limit (uncompressed).
+      expect(
+        utf8.encode(await catalog.encodeJson()).length,
+        greaterThan(128 * 1024 * 1024),
+      );
+      final store = WebDavCatalogStore(dir, scope);
+      expect(await store.save(catalog), 400000);
+      final restored = (await WebDavCatalogStore(
+        dir,
+        scope,
+      ).load(root)).catalog;
+      expect(restored.fileCount, 400000);
+      expect(restored.complete, isTrue);
+      expect(restored.titles.length, 66667);
+      expect(restored.sortedTitles.where((t) => t.series).length, 33334);
+      expect(restored.sortedTitles.where((t) => !t.series).length, 33333);
+      expect(
+        restored.titles['fixture:66666']!.episodes.last.name,
+        'file-399999.mkv',
+      );
+      expect(restored.fileCount, 400000);
+      expect(restored.complete, isTrue);
+      await expectLater(
+        store.save(sample(200000)),
+        throwsA(isA<CatalogRecoveryException>()),
+      );
+    },
+    timeout: const Timeout(Duration(minutes: 5)),
+  );
+
+  test(
     'recover larger valid archived snapshot without changing original',
     () async {
       final dir = await Directory.systemTemp.createTemp('baka-archive');

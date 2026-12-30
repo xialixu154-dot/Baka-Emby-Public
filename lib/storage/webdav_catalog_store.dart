@@ -16,7 +16,9 @@ class WebDavCatalogStore {
   }
   final Directory documents, legacy;
   final String scope;
-  static const _maxBytes = 128 * 1024 * 1024;
+  // Allow large libraries with long filenames and metadata to grow beyond
+  // the previous 128 MiB ceiling. Keep save and restore bounded identically.
+  static const _maxBytes = 256 * 1024 * 1024;
   int? _active;
   int _generation = 0;
   int _largestKnownCount = 0;
