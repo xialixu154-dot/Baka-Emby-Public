@@ -27,14 +27,10 @@ class MainActivity: AudioServiceActivity() {
         offlineP2p?.dispose()
         offlineP2p = OfflineP2pBridge(this, flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "baka/shared_media_tls").setMethodCallHandler { call, result ->
-            if (call.method == "generate") {
-                try {
-                    result.success(SharedMediaTlsIdentity.generate())
-                } catch (_: Exception) {
-                    result.error("identity_failed", "无法创建临时加密身份", null)
-                }
-            } else {
-                result.notImplemented()
+            when (call.method) {
+                "generate" -> SharedMediaIdentityBridge.generate(false, result)
+                "generateRsa" -> SharedMediaIdentityBridge.generate(true, result)
+                else -> result.notImplemented()
             }
         }
 

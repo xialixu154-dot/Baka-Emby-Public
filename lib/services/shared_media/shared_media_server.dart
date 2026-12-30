@@ -74,7 +74,7 @@ class SharedMediaPairing {
   String toShareString() => jsonEncode(toJson());
 }
 
-/// Ephemeral, one-use P-256 TLS identity created using Android JCA.
+/// Ephemeral, one-use EC or RSA TLS identity created using Android JCA.
 /// Only the certificate DER fingerprint can be sent to the peer.
 class SharedMediaTlsIdentity {
   SharedMediaTlsIdentity({
@@ -92,6 +92,7 @@ class SharedMediaTlsIdentity {
   final Uint8List _certificateDer;
   final Uint8List _privateKeyPkcs8;
   bool _used = false;
+  SecurityContext? _prepared;
 
   String get fingerprint => sha256.convert(_certificateDer).toString();
 
@@ -108,12 +109,15 @@ class SharedMediaTlsIdentity {
 
   void discard() {
     _used = true;
+    _prepared = null;
     _privateKeyPkcs8.fillRange(0, _privateKeyPkcs8.length, 0);
   }
 
-  SecurityContext consume() {
+  /// Load and validate the bytes with Dart's TLS implementation before
+  /// attempting to bind. The context stays one-use and is never persisted.
+  void prepare() {
     if (_used) throw StateError('加密身份已使用');
-    _used = true;
+    if (_prepared != null) return;
     final context = SecurityContext(withTrustedRoots: false)
       ..minimumTlsProtocolVersion = TlsProtocolVersion.tls1_2;
     List<int>? secretPem;
@@ -121,11 +125,22 @@ class SharedMediaTlsIdentity {
       context.useCertificateChainBytes(_pem('CERTIFICATE', _certificateDer));
       secretPem = _pem('PRIVATE KEY', _privateKeyPkcs8);
       context.usePrivateKeyBytes(secretPem);
-      return context;
+      _prepared = context;
+    } catch (_) {
+      _used = true;
+      rethrow;
     } finally {
       _privateKeyPkcs8.fillRange(0, _privateKeyPkcs8.length, 0);
       if (secretPem != null) secretPem.fillRange(0, secretPem.length, 0);
     }
+  }
+
+  SecurityContext consume() {
+    prepare();
+    _used = true;
+    final context = _prepared!;
+    _prepared = null;
+    return context;
   }
 }
 
@@ -138,6 +153,20 @@ enum SharedMediaStartStage {
   identity,
   bind,
   cancelled,
+}
+
+/// Allowlisted native or Dart classification; never include exception messages.
+enum SharedIdentityFault {
+  notAttempted,
+  platformUnavailable,
+  platformFailure,
+  keyGeneration,
+  keyEncoding,
+  signature,
+  certificateParse,
+  certificateVerify,
+  invalidPayload,
+  tlsContext,
 }
 
 class SharedMediaStartException implements Exception {
@@ -154,6 +183,13 @@ class SharedMediaStartException implements Exception {
   };
   @override
   String toString() => message;
+}
+
+class SharedMediaIdentityException extends SharedMediaStartException {
+  const SharedMediaIdentityException(this.primary, this.fallback)
+    : super(SharedMediaStartStage.identity);
+  final SharedIdentityFault primary;
+  final SharedIdentityFault fallback;
 }
 
 /// Group formation can be reported before the kernel has installed its local

@@ -86,6 +86,8 @@ class OfflineShareDiagnostics {
     ShareDiagnosticEvent event, {
     SharedMediaStartStage? stage,
     SharedLibraryFault? fault,
+    SharedIdentityFault? identityPrimary,
+    SharedIdentityFault? identityFallback,
     int? count,
     int? receivedBytes,
     int? totalBytes,
@@ -95,6 +97,9 @@ class OfflineShareDiagnostics {
         event.name,
         if (stage != null) 'stage=${stage.name}',
         if (fault != null) 'fault=${fault.name}',
+        if (identityPrimary != null) 'identityPrimary=${identityPrimary.name}',
+        if (identityFallback != null)
+          'identityFallback=${identityFallback.name}',
         if (count != null) 'count=${count.clamp(0, 10000)}',
         if (receivedBytes != null && receivedBytes >= 0)
           'received=$receivedBytes',

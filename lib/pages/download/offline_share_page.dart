@@ -511,6 +511,12 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
         _diagnostics.event(
           ShareDiagnosticEvent.controlFailure,
           stage: failure.stage,
+          identityPrimary: failure is host.SharedMediaIdentityException
+              ? failure.primary
+              : null,
+          identityFallback: failure is host.SharedMediaIdentityException
+              ? failure.fallback
+              : null,
         );
         setState(() => _error = failure.message);
       }
@@ -757,6 +763,12 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
         _diagnostics.event(
           ShareDiagnosticEvent.mediaFailure,
           stage: failure.stage,
+          identityPrimary: failure is host.SharedMediaIdentityException
+              ? failure.primary
+              : null,
+          identityFallback: failure is host.SharedMediaIdentityException
+              ? failure.fallback
+              : null,
         );
         if (mounted && generation == _generation)
           setState(() => _error = failure.message);

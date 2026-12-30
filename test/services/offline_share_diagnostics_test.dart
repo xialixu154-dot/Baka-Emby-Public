@@ -33,6 +33,8 @@ void main() {
       d.event(
         ShareDiagnosticEvent.controlFailure,
         stage: SharedMediaStartStage.identity,
+        identityPrimary: SharedIdentityFault.keyGeneration,
+        identityFallback: SharedIdentityFault.certificateParse,
       );
       d.event(
         ShareDiagnosticEvent.receiveFailure,
@@ -53,7 +55,12 @@ void main() {
       expect(RegExp(r'\bp2p connected\b').allMatches(report).length, 1);
       expect(report, contains('localAddressReady=true'));
       expect(report, contains('error=other'));
-      expect(report, contains('stage=identity'));
+      expect(
+        report,
+        contains(
+          'stage=identity identityPrimary=keyGeneration identityFallback=certificateParse',
+        ),
+      );
       expect(report, contains('fault=sourceDigest received=4096 total=8192'));
       for (var i = 0; i < 100; i++) {
         d.event(ShareDiagnosticEvent.libraryReady, count: i);

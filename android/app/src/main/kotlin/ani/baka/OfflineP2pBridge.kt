@@ -280,6 +280,12 @@ internal class OfflineP2pBridge(
             result.error("disposed", null, null)
             return
         }
+        // The established control channel is also a recovery route if the
+        // dedicated channel was not registered on a reused Flutter engine.
+        if (call.method == "generateTlsIdentity" || call.method == "generateTlsIdentityRsa") {
+            SharedMediaIdentityBridge.generate(call.method == "generateTlsIdentityRsa", result)
+            return
+        }
         try {
             listenReceivers()
             when (call.method) {
