@@ -4,6 +4,50 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets(
+    'batch download keeps exact multi-season checks and waits for explicit queue',
+    (tester) async {
+      final title = WebDavTitle('series', '测试剧集', true);
+      const a = WebDavEpisode('a', 'https://fixture.test/a.mkv', 1, 1);
+      const b = WebDavEpisode('b', 'https://fixture.test/b.mkv', 2, 1);
+      const c = WebDavEpisode('c', 'https://fixture.test/c.mkv', 2, 2);
+      final queued = <List<WebDavEpisode>>[];
+      var plays = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: WebDavDetailPage(
+            title: title,
+            episodes: const [a, b, c],
+            onPlay: (_) => plays++,
+            onDownload: (items) async => queued.add(items),
+          ),
+        ),
+      );
+      await tester.tap(find.text('批量下载'));
+      await tester.pumpAndSettle();
+      expect(queued, isEmpty);
+      expect(plays, 0);
+      await tester.tap(find.widgetWithText(CheckboxListTile, '第 1 季 · 第 1 集'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('webdav-batch-season')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('第 2 季').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('选择本季'));
+      await tester.pumpAndSettle();
+      expect(find.text('已选 3 集'), findsOneWidget);
+      await tester.tap(find.widgetWithText(CheckboxListTile, '第 2 季 · 第 1 集'));
+      await tester.pumpAndSettle();
+      expect(queued, isEmpty);
+      await tester.tap(find.text('加入下载（2）'));
+      await tester.pumpAndSettle();
+      expect(queued, [
+        [a, c],
+      ]);
+      expect(plays, 0);
+    },
+  );
+
   testWidgets('verified lazy synopsis is displayed without opening media', (
     tester,
   ) async {

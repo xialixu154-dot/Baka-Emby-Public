@@ -315,6 +315,39 @@ class _SeriesDetailState extends State<_SeriesDetail> {
     if (mounted && item != null) setState(() => selected = item);
   }
 
+  Future<void> batchDownload() async {
+    if (busy || !widget.library.mounted) return;
+    final account = widget.library.widget.account;
+    final selected = await showModalBottomSheet<List<EmbyItem>>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) =>
+          _EmbyEpisodeSheet(widget.item, widget.library, batch: true),
+    );
+    if (!mounted ||
+        !widget.library.mounted ||
+        !identical(account, widget.library.widget.account) ||
+        selected == null ||
+        selected.isEmpty)
+      return;
+    setState(() => busy = true);
+    try {
+      final added = await downloads.enqueueEmbyBatch(account, selected);
+      if (mounted)
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('已加入 $added 集，已有任务未重复添加')));
+    } catch (_) {
+      if (mounted)
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('加入下载列表时发生错误，已有任务未删除')));
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
   Future<void> play() async {
     final item = selected;
     if (item == null || busy) return;
@@ -411,6 +444,11 @@ class _SeriesDetailState extends State<_SeriesDetail> {
                   icon: const Icon(Icons.list),
                   label: const Text('选集'),
                 ),
+                OutlinedButton.icon(
+                  onPressed: busy ? null : batchDownload,
+                  icon: const Icon(Icons.playlist_add),
+                  label: const Text('批量下载'),
+                ),
                 if (selected != null) ...[
                   OutlinedButton.icon(
                     onPressed: busy ? null : play,
@@ -433,7 +471,8 @@ class _SeriesDetailState extends State<_SeriesDetail> {
 }
 
 class _EmbyEpisodeSheet extends StatefulWidget {
-  const _EmbyEpisodeSheet(this.series, this.library);
+  const _EmbyEpisodeSheet(this.series, this.library, {this.batch = false});
+  final bool batch;
   final EmbyItem series;
   final _LibraryState library;
   @override
@@ -443,6 +482,7 @@ class _EmbyEpisodeSheet extends StatefulWidget {
 class _EmbyEpisodeSheetState extends State<_EmbyEpisodeSheet> {
   late EmbyItem _parent = widget.series;
   final _items = <EmbyItem>[];
+  final _checked = <String, EmbyItem>{};
   bool busy = false, more = false;
   int _generation = 0, _offset = 0;
   String? error;
@@ -494,7 +534,10 @@ class _EmbyEpisodeSheetState extends State<_EmbyEpisodeSheet> {
       });
     } on EmbyError catch (e) {
       if (mounted && generation == _generation)
-        setState(() => error = e.message);
+        setState(() {
+          error = e.message;
+          if (e.statusCode == 401 || e.statusCode == 403) _checked.clear();
+        });
     } catch (_) {
       if (mounted && generation == _generation)
         setState(() => error = '无法读取剧集，请重试');
@@ -510,7 +553,7 @@ class _EmbyEpisodeSheetState extends State<_EmbyEpisodeSheet> {
 
   @override
   Widget build(BuildContext context) {
-    final resume = widget.library.ready
+    final resume = !widget.batch && widget.library.ready
         ? widget.library.history.resumeEpisode(_items)
         : null;
     return SizedBox(
@@ -528,6 +571,37 @@ class _EmbyEpisodeSheetState extends State<_EmbyEpisodeSheet> {
               _parent.id == widget.series.id ? '选择季 / 集' : _parent.title,
             ),
           ),
+          if (widget.batch)
+            Column(
+              children: [
+                Text('已选 ${_checked.length} 集 · 仅已加载条目'),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    TextButton(
+                      onPressed:
+                          busy ||
+                              error != null ||
+                              !_items.any((i) => i.type == 'Episode')
+                          ? null
+                          : () => setState(() {
+                              for (final item in _items) {
+                                if (item.type == 'Episode')
+                                  _checked[item.id] = item;
+                              }
+                            }),
+                      child: const Text('全选已加载'),
+                    ),
+                    TextButton(
+                      onPressed: _checked.isEmpty
+                          ? null
+                          : () => setState(_checked.clear),
+                      child: const Text('清空'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           if (resume != null)
             ListTile(
               title: Text('继续观看 · ${resume.label}'),
@@ -553,6 +627,21 @@ class _EmbyEpisodeSheetState extends State<_EmbyEpisodeSheet> {
                     child: const Text('加载更多'),
                   );
                 final item = _items[i];
+                if (widget.batch && item.type == 'Episode') {
+                  return CheckboxListTile(
+                    title: Text(item.label),
+                    value: _checked.containsKey(item.id),
+                    onChanged: busy || error != null
+                        ? null
+                        : (on) => setState(() {
+                            if (on == true) {
+                              _checked[item.id] = item;
+                            } else {
+                              _checked.remove(item.id);
+                            }
+                          }),
+                  );
+                }
                 return ListTile(
                   title: Text(item.label),
                   trailing: item.folder
@@ -569,6 +658,19 @@ class _EmbyEpisodeSheetState extends State<_EmbyEpisodeSheet> {
           ),
           if (_items.isEmpty && !busy && error == null)
             const Padding(padding: EdgeInsets.all(8), child: Text('暂无可用剧集')),
+          if (widget.batch)
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: SizedBox(
+                width: double.infinity,
+                child: FilledButton(
+                  onPressed: busy || error != null || _checked.isEmpty
+                      ? null
+                      : () => Navigator.pop(context, _checked.values.toList()),
+                  child: Text('加入下载（${_checked.length}）'),
+                ),
+              ),
+            ),
         ],
       ),
     );

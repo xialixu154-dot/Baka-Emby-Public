@@ -420,6 +420,12 @@ class DownloadService {
     return addTasks([createEmbyDownloadTask(a,item)]) > 0;
   }
 
+  Future<int> enqueueEmbyBatch(EmbyAccount account,List<EmbyItem> items) async {
+    await init();
+    final byId={for(final item in items)if(item.type=='Episode'&&item.id.isNotEmpty)item.id:item};
+    return addTasks(byId.values.map((item)=>createEmbyDownloadTask(account,item)));
+  }
+
   Future<EmbyAccount?> _embyAccount(DownloadTask task) async {
     final key = Uri.parse(task.url);
     if (key.scheme != 'emby' || key.pathSegments.length != 1) return null;

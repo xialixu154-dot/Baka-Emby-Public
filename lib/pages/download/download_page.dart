@@ -24,6 +24,99 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
   bool _showFrameResults = false;
   bool _loading = true;
   bool _loadFailed = false;
+  bool _selecting = false;
+  final _selectedTasks = <String>{};
+
+  bool _requiresIndividualApproval(DownloadTask task) =>
+      (task.failure?.startsWith(downloadRestartRequiredPrefix) ?? false) ||
+      (task.url.startsWith('emby://') &&
+          pendingDownloadOrigin(task.failure) != null);
+  void _applySelection(bool resume) {
+    final chosen = _service.tasks
+        .where(
+          (task) =>
+              _selectedTasks.contains(task.id) &&
+              task.status != DownloadStatus.completed,
+        )
+        .toList();
+    var applied = 0, skipped = 0;
+    for (final task in chosen) {
+      if (resume) {
+        if (task.status != DownloadStatus.paused &&
+            task.status != DownloadStatus.failed)
+          continue;
+        if (_requiresIndividualApproval(task)) {
+          skipped++;
+          continue;
+        }
+        _service.resume(task);
+        applied++;
+      } else if (task.status == DownloadStatus.downloading ||
+          task.status == DownloadStatus.waiting) {
+        _service.pause(task);
+        applied++;
+      }
+    }
+    if (mounted) {
+      setState(() {});
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '已${resume ? '继续' : '暂停'} $applied 项' +
+                (skipped > 0 ? ' · $skipped 项需单独确认' : ''),
+          ),
+        ),
+      );
+    }
+  }
+
+  Widget _selectionControls(List<DownloadTask> tasks) {
+    final active = tasks
+        .where((t) => t.status != DownloadStatus.completed)
+        .toList();
+    final count = active.where((t) => _selectedTasks.contains(t.id)).length;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('已选 $count 项 · 不删除原片'),
+          Wrap(
+            spacing: 8,
+            children: [
+              TextButton(
+                onPressed: active.isEmpty
+                    ? null
+                    : () => setState(
+                        () => _selectedTasks.addAll(active.map((t) => t.id)),
+                      ),
+                child: const Text('全选任务'),
+              ),
+              TextButton(
+                onPressed: count == 0
+                    ? null
+                    : () => setState(_selectedTasks.clear),
+                child: const Text('清空选择'),
+              ),
+              OutlinedButton(
+                onPressed: count == 0 ? null : () => _applySelection(false),
+                child: const Text('暂停所选'),
+              ),
+              OutlinedButton(
+                onPressed: count == 0 ? null : () => _applySelection(true),
+                child: const Text('继续所选'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _exitSelection() => setState(() {
+    _selecting = false;
+    _selectedTasks.clear();
+  });
 
   Future<void> _load() async {
     if (mounted)
@@ -56,7 +149,10 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
         automaticallyImplyLeading: !widget.embedded,
         title: Text(widget.embedded ? '下载管理' : '缓存'),
         actions: [
-          if (Theme.of(context).platform == TargetPlatform.android)
+          if (_selecting)
+            TextButton(onPressed: _exitSelection, child: const Text('完成')),
+          if (!_selecting &&
+              Theme.of(context).platform == TargetPlatform.android)
             IconButton(
               tooltip: '共享影片',
               icon: const Icon(Icons.wifi_tethering),
@@ -66,7 +162,8 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
                 ),
               ),
             ),
-          if (!_loading &&
+          if (!_selecting &&
+              !_loading &&
               !_loadFailed &&
               Theme.of(context).platform == TargetPlatform.android)
             TextButton(
@@ -77,9 +174,13 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
               ),
               child: const Text('补帧'),
             ),
-          if (!_loading && !_loadFailed && !_showFrameResults)
+          if (!_selecting && !_loading && !_loadFailed && !_showFrameResults)
             PopupMenuButton<String>(
               onSelected: (val) {
+                if (val == 'select_tasks') {
+                  setState(() => _selecting = true);
+                  return;
+                }
                 if (val == 'pause_all') _service.pause();
                 if (val == 'resume_all') _service.resume();
                 if (val == 'clear_completed') {
@@ -90,6 +191,7 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
                 }
               },
               itemBuilder: (context) => const [
+                PopupMenuItem(value: 'select_tasks', child: Text('选择任务')),
                 PopupMenuItem(value: 'pause_all', child: Text('全部暂停')),
                 PopupMenuItem(value: 'resume_all', child: Text('全部继续')),
                 PopupMenuItem(value: 'clear_completed', child: Text('清除已完成记录')),
@@ -122,7 +224,8 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
                       '${_service.restoreSkippedCount} 条旧下载记录无法读取，已保留原数据',
                     ),
                   ),
-                if (Theme.of(context).platform == TargetPlatform.android)
+                if (!_selecting &&
+                    Theme.of(context).platform == TargetPlatform.android)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
                     child: SizedBox(
@@ -168,6 +271,46 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
 
   Widget _buildTasks(BuildContext context, List<DownloadTask> tasks) {
     final theme = Theme.of(context);
+    if (_selecting) {
+      final active = tasks
+          .where((t) => t.status != DownloadStatus.completed)
+          .toList()
+          .reversed
+          .toList();
+      return Column(
+        children: [
+          _selectionControls(active),
+          Expanded(
+            child: active.isEmpty
+                ? const Center(child: Text('暂无需要管理的下载任务'))
+                : ListView.builder(
+                    itemCount: active.length,
+                    itemBuilder: (_, index) {
+                      final task = active[index];
+                      return CheckboxListTile(
+                        key: ValueKey('select-${task.id}'),
+                        title: Text(task.title),
+                        subtitle: Text(
+                          [
+                            task.subtitle,
+                            task.status.label,
+                          ].whereType<String>().join(' · '),
+                        ),
+                        value: _selectedTasks.contains(task.id),
+                        onChanged: (on) => setState(() {
+                          if (on == true) {
+                            _selectedTasks.add(task.id);
+                          } else {
+                            _selectedTasks.remove(task.id);
+                          }
+                        }),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      );
+    }
     if (tasks.isEmpty) {
       return Center(
         child: Column(
@@ -512,18 +655,26 @@ class _TaskCard extends StatelessWidget {
                                     ValueListenableBuilder<bool>(
                                       valueListenable: task.playbackWaiting,
                                       builder: (context, waiting, _) =>
-                                        ValueListenableBuilder<double>(
-                                          valueListenable: task.bytesPerSecond,
-                                          builder: (context, speed, _) {
-                                            final remaining = progress.total - progress.bytes;
-                                            final eta = speed > 0 && remaining > 0
-                                              ? ' · 约 ${(remaining / speed / 60).ceil()} 分钟' : '';
-                                            return Text(waiting
-                                              ? '播放优先 · 等待缓冲恢复'
-                                              : '${formatBytes(speed.round())}/s$eta',
-                                              style: theme.textTheme.bodySmall);
-                                          },
-                                        ),
+                                          ValueListenableBuilder<double>(
+                                            valueListenable:
+                                                task.bytesPerSecond,
+                                            builder: (context, speed, _) {
+                                              final remaining =
+                                                  progress.total -
+                                                  progress.bytes;
+                                              final eta =
+                                                  speed > 0 && remaining > 0
+                                                  ? ' · 约 ${(remaining / speed / 60).ceil()} 分钟'
+                                                  : '';
+                                              return Text(
+                                                waiting
+                                                    ? '播放优先 · 等待缓冲恢复'
+                                                    : '${formatBytes(speed.round())}/s$eta',
+                                                style:
+                                                    theme.textTheme.bodySmall,
+                                              );
+                                            },
+                                          ),
                                     ),
                                 ],
                               ),

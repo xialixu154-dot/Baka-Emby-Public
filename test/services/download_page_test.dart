@@ -10,6 +10,24 @@ class _FakeDownloadService extends DownloadService {
   int initCalls = 0;
   bool failFirst = false;
   int restarts = 0;
+  final pauses = <String>[], resumes = <String>[];
+  @override
+  void pause([DownloadTask? selected]) {
+    if (selected != null) {
+      pauses.add(selected.id);
+      selected.status = DownloadStatus.paused;
+      rows.value = List.of(rows.value);
+    }
+  }
+
+  @override
+  void resume([DownloadTask? selected]) {
+    if (selected != null) {
+      resumes.add(selected.id);
+      selected.status = DownloadStatus.waiting;
+      rows.value = List.of(rows.value);
+    }
+  }
 
   @override
   List<DownloadTask> get tasks => rows.value;
@@ -50,6 +68,46 @@ DownloadTask _row(
 );
 
 void main() {
+  testWidgets(
+    'selected task management never silently restarts or deletes files',
+    (tester) async {
+      final service = _FakeDownloadService();
+      downloads = service;
+      service.rows.value = [
+        _row('active', 'a', '正在下载', status: DownloadStatus.waiting),
+        _row('paused', 'b', '已暂停', status: DownloadStatus.paused),
+        _row('costly', 'c', '需要确认', status: DownloadStatus.failed),
+        _row('completed', 'd', '原片已完成'),
+      ];
+      await tester.pumpWidget(const MaterialApp(home: DownloadManagerPage()));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(PopupMenuButton<String>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('选择任务'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('select-completed')), findsNothing);
+      await tester.tap(find.text('全选任务'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('暂停所选'));
+      await tester.pumpAndSettle();
+      expect(service.pauses, ['active']);
+      await tester.tap(find.text('继续所选'));
+      await tester.pumpAndSettle();
+      expect(service.resumes, ['active', 'paused']);
+      expect(service.restarts, 0);
+      expect(service.rows.value.map((t) => t.id), contains('completed'));
+      expect(
+        service.rows.value.singleWhere((t) => t.id == 'costly').status,
+        DownloadStatus.failed,
+      );
+      await tester.tap(find.text('完成'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('select-costly')), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      await service.dispose();
+    },
+  );
+
   testWidgets('download page shows load failure and recovers via retry', (
     tester,
   ) async {

@@ -47,7 +47,9 @@ class _WebDavDetailPageState extends State<WebDavDetailPage> {
 
   String _label(WebDavEpisode entry) => !_series || entry.episode == null
       ? entry.name
-      : '第 ${entry.season ?? 1} 季 · 第 ${entry.episode} 集';
+      : entry.season == null
+      ? '第 ${entry.episode} 集'
+      : '第 ${entry.season} 季 · 第 ${entry.episode} 集';
 
   Future<void> _selectEpisode() async {
     final selected = await showModalBottomSheet<WebDavEpisode>(
@@ -69,11 +71,21 @@ class _WebDavDetailPageState extends State<WebDavDetailPage> {
     }
   }
 
-  Future<void> _download(WebDavEpisode entry) async {
-    if (_queuing || !_entries.any((e) => e.path == entry.path)) return;
+  Future<void> _download(WebDavEpisode entry) => _downloadEntries([entry]);
+
+  Future<void> _downloadEntries(List<WebDavEpisode> selected) async {
+    if (_queuing || selected.isEmpty) return;
+    final requested = selected.map((entry) => entry.path).toSet();
+    // Re-resolve only against the authorized snapshot. Never queue an item
+    // returned from another source or a stale route.
+    final valid = {
+      for (final entry in _entries)
+        if (requested.contains(entry.path)) entry.path: entry,
+    }.values.toList();
+    if (valid.isEmpty || valid.length != requested.length) return;
     setState(() => _queuing = true);
     try {
-      await widget.onDownload([entry]);
+      await widget.onDownload(valid);
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -83,6 +95,21 @@ class _WebDavDetailPageState extends State<WebDavDetailPage> {
     } finally {
       if (mounted) setState(() => _queuing = false);
     }
+  }
+
+  Future<void> _batchDownload() async {
+    if (_queuing || !_series || _entries.length < 2) return;
+    final selected = await showModalBottomSheet<List<WebDavEpisode>>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => _BatchEpisodeSheet(
+        entries: _entries,
+        label: _label,
+        initialSeason: _selected?.season,
+      ),
+    );
+    if (mounted && selected != null) await _downloadEntries(selected);
   }
 
   @override
@@ -183,6 +210,12 @@ class _WebDavDetailPageState extends State<WebDavDetailPage> {
                     icon: const Icon(Icons.download_outlined),
                     label: Text(_queuing ? '正在加入…' : '下载'),
                   ),
+                  if (_series && _entries.length > 1)
+                    OutlinedButton.icon(
+                      onPressed: _queuing ? null : _batchDownload,
+                      icon: const Icon(Icons.playlist_add),
+                      label: const Text('批量下载'),
+                    ),
                   if (_series || _entries.length > 1)
                     OutlinedButton.icon(
                       onPressed: _selectEpisode,
@@ -293,6 +326,142 @@ class _EpisodeSheetState extends State<_EpisodeSheet> {
                   onTap: () => Navigator.pop(context, entry),
                 );
               },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Multi-select only existing authorized episodes. A season switch preserves
+/// previous checks; all/season selection are explicit, and download starts
+/// only after tapping the final queue action.
+class _BatchEpisodeSheet extends StatefulWidget {
+  const _BatchEpisodeSheet({
+    required this.entries,
+    required this.label,
+    this.initialSeason,
+  });
+  final List<WebDavEpisode> entries;
+  final String Function(WebDavEpisode) label;
+  final int? initialSeason;
+  @override
+  State<_BatchEpisodeSheet> createState() => _BatchEpisodeSheetState();
+}
+
+class _BatchEpisodeSheetState extends State<_BatchEpisodeSheet> {
+  late final entries = <String, WebDavEpisode>{
+    for (final e in widget.entries) e.path: e,
+  }.values.toList();
+  late final seasons = entries.map((e) => e.season).toSet().toList()
+    ..sort((a, b) => (a ?? 10000).compareTo(b ?? 10000));
+  late int? season = seasons.contains(widget.initialSeason)
+      ? widget.initialSeason
+      : seasons.firstOrNull;
+  final selected = <String>{};
+  String _key(int? n) => n?.toString() ?? 'unknown';
+  String _seasonLabel(int? n) => n == null
+      ? '季数未知'
+      : n == 0
+      ? '特别篇'
+      : '第 $n 季';
+  @override
+  Widget build(BuildContext context) {
+    final visible = entries
+        .where((e) => e.season == season)
+        .toList(growable: false);
+    return SizedBox(
+      height: MediaQuery.sizeOf(context).height * .78,
+      child: Column(
+        children: [
+          ListTile(
+            title: const Text('批量下载'),
+            subtitle: Text('已选 ${selected.length} 集'),
+            trailing: IconButton(
+              onPressed: () => Navigator.pop(context),
+              icon: const Icon(Icons.close),
+            ),
+          ),
+          if (seasons.length > 1)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: DropdownButton<String>(
+                key: const ValueKey('webdav-batch-season'),
+                isExpanded: true,
+                value: _key(season),
+                items: [
+                  for (final n in seasons)
+                    DropdownMenuItem(
+                      value: _key(n),
+                      child: Text(_seasonLabel(n)),
+                    ),
+                ],
+                onChanged: (v) {
+                  if (v != null)
+                    setState(
+                      () => season = v == 'unknown' ? null : int.parse(v),
+                    );
+                },
+              ),
+            ),
+          Wrap(
+            spacing: 8,
+            children: [
+              if (seasons.length > 1)
+                TextButton(
+                  onPressed: () => setState(
+                    () => selected.addAll(visible.map((e) => e.path)),
+                  ),
+                  child: const Text('选择本季'),
+                ),
+              TextButton(
+                onPressed: () =>
+                    setState(() => selected.addAll(entries.map((e) => e.path))),
+                child: const Text('全选'),
+              ),
+              TextButton(
+                onPressed: selected.isEmpty
+                    ? null
+                    : () => setState(selected.clear),
+                child: const Text('清空'),
+              ),
+            ],
+          ),
+          Expanded(
+            child: ListView.builder(
+              itemCount: visible.length,
+              itemBuilder: (_, i) {
+                final entry = visible[i];
+                return CheckboxListTile(
+                  value: selected.contains(entry.path),
+                  title: Text(widget.label(entry)),
+                  onChanged: (on) => setState(() {
+                    if (on == true) {
+                      selected.add(entry.path);
+                    } else {
+                      selected.remove(entry.path);
+                    }
+                  }),
+                );
+              },
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: SizedBox(
+              width: double.infinity,
+              child: FilledButton(
+                onPressed: selected.isEmpty
+                    ? null
+                    : () => Navigator.pop(
+                        context,
+                        entries
+                            .where((e) => selected.contains(e.path))
+                            .toList(),
+                      ),
+                child: Text('加入下载（${selected.length}）'),
+              ),
             ),
           ),
         ],

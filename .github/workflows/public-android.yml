@@ -35,7 +35,7 @@ jobs:
           sdkmanager --sdk_root="$ANDROID_HOME" --install 'platforms;android-34' 'platforms;android-35' 'platforms;android-36' 'build-tools;35.0.0' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
           flutter precache --android
           flutter pub get --enforce-lockfile
-          printf '%s\n' "sdk.dir=$ANDROID_HOME" "flutter.sdk=$FLUTTER_ROOT" "cmake.dir=$ANDROID_HOME/cmake/3.22.1" flutter.buildMode=release flutter.versionName=0.2.44 flutter.versionCode=56 > android/local.properties
+          printf '%s\n' "sdk.dir=$ANDROID_HOME" "flutter.sdk=$FLUTTER_ROOT" "cmake.dir=$ANDROID_HOME/cmake/3.22.1" flutter.buildMode=release flutter.versionName=0.2.45 flutter.versionCode=57 > android/local.properties
       - name: Read pinned official Emby SDK contract
         uses: actions/checkout@v4
         with:
@@ -124,9 +124,9 @@ jobs:
           apk="$(find build/app/outputs/apk -type f -name '*arm64*-unsigned.apk' -print -quit)"
           test -n "$apk"
           mkdir -p out
-          zipalign -f -P 16 4 "$apk" out/Baka-Emby-0.2.44-56-arm64-UNSIGNED.apk
+          zipalign -f -P 16 4 "$apk" out/Baka-Emby-0.2.45-57-arm64-UNSIGNED.apk
           aapt2 dump badging out/*.apk > out/manifest.txt
-          grep -q "package: name='ani.baka.emby' versionCode='56'" out/manifest.txt
+          grep -q "package: name='ani.baka.emby' versionCode='57'" out/manifest.txt
           grep -Fx "native-code: 'arm64-v8a'" out/manifest.txt
           grep -Fx "application-label:'巴卡'" out/manifest.txt
           grep -q '^application-icon-' out/manifest.txt
@@ -134,11 +134,11 @@ jobs:
           unzip -Z1 out/*.apk | grep -Fx 'assets/anvil/FFmpeg-LGPL-2.1.txt'
           if unzip -Z1 out/*.apk | grep -Ei '(^lib/arm64-v8a/libQnn|assets/anvil/v7[59]/)'; then exit 1; fi
           unzip -tq out/*.apk
-          grep -q "versionName='0.2.44'" out/manifest.txt
+          grep -q "versionName='0.2.45'" out/manifest.txt
           (cd out; sha256sum *.apk > SHA256.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: Baka-Emby-0.2.44-public-verification-unsigned
+          name: Baka-Emby-0.2.45-public-verification-unsigned
           path: out/
           if-no-files-found: error
           retention-days: 2
