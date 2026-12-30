@@ -6,6 +6,7 @@ import 'package:baka/sharing/shared_library_client.dart';
 
 enum ShareDiagnosticEvent {
   controlStart,
+  identityReady,
   controlReady,
   controlFailure,
   joinStart,
@@ -96,6 +97,7 @@ class OfflineShareDiagnostics {
     SharedLibraryFault? fault,
     SharedIdentityFault? identityPrimary,
     SharedIdentityFault? identityFallback,
+    SharedIdentityBackend? identityBackend,
     int? count,
     int? receivedBytes,
     int? totalBytes,
@@ -108,6 +110,7 @@ class OfflineShareDiagnostics {
         if (identityPrimary != null) 'identityPrimary=${identityPrimary.name}',
         if (identityFallback != null)
           'identityFallback=${identityFallback.name}',
+        if (identityBackend != null) 'identityBackend=${identityBackend.name}',
         if (count != null) 'count=${count.clamp(0, 10000)}',
         if (receivedBytes != null && receivedBytes >= 0)
           'received=$receivedBytes',

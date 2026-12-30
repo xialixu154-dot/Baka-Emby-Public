@@ -74,12 +74,15 @@ class SharedMediaPairing {
   String toShareString() => jsonEncode(toJson());
 }
 
-/// Ephemeral, one-use EC or RSA TLS identity created using Android JCA.
+enum SharedIdentityBackend { androidNative, localDart }
+
+/// Ephemeral, one-use EC or RSA TLS identity.
 /// Only the certificate DER fingerprint can be sent to the peer.
 class SharedMediaTlsIdentity {
   SharedMediaTlsIdentity({
     required List<int> certificateDer,
     required List<int> privateKeyPkcs8,
+    this.backend = SharedIdentityBackend.androidNative,
   }) : _certificateDer = Uint8List.fromList(certificateDer),
        _privateKeyPkcs8 = Uint8List.fromList(privateKeyPkcs8) {
     if (_certificateDer.isEmpty ||
@@ -89,6 +92,7 @@ class SharedMediaTlsIdentity {
       throw const FormatException('无法创建加密身份');
     }
   }
+  final SharedIdentityBackend backend;
   final Uint8List _certificateDer;
   final Uint8List _privateKeyPkcs8;
   bool _used = false;
@@ -160,6 +164,8 @@ enum SharedIdentityFault {
   notAttempted,
   platformUnavailable,
   platformFailure,
+  platformTimeout,
+  localCrypto,
   keyGeneration,
   keyEncoding,
   signature,

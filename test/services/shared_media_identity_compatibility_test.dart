@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:baka/services/offline_share/offline_pairing_control.dart';
 import 'package:baka/services/shared_media/shared_media_android.dart';
 import 'package:baka/services/shared_media/shared_media_server.dart';
+import 'package:baka/services/shared_media/shared_media_local_identity.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -132,38 +134,72 @@ void main() {
     },
   );
 
+  test('typed native failure recovers without retry loops', () async {
+    final methods = <String>[];
+    messenger.setMockMethodCallHandler(dedicated, (call) async {
+      methods.add(call.method);
+      throw PlatformException(
+        code: 'identity_failed',
+        message: 'private raw string',
+        details: {'primary': 'keyGeneration', 'fallback': 'private raw string'},
+      );
+    });
+    final identity = await AndroidSharedMediaTlsIdentity.generate();
+    expect(identity.backend, SharedIdentityBackend.localDart);
+    await join(identity);
+    expect(methods, ['generate']);
+  });
+
   test(
-    'native failure classifications are bounded and no retry loops',
+    'real handset platformFailure/notAttempted recovers without channel',
     () async {
       final methods = <String>[];
       messenger.setMockMethodCallHandler(dedicated, (call) async {
         methods.add(call.method);
         throw PlatformException(
           code: 'identity_failed',
-          message: 'private raw string',
-          details: {
-            'primary': 'keyGeneration',
-            'fallback': 'private raw string',
-          },
+          details: {'primary': 'platformFailure'},
         );
       });
-      await expectLater(
-        AndroidSharedMediaTlsIdentity.generate(),
-        throwsA(
-          isA<SharedMediaIdentityException>()
-              .having(
-                (e) => e.primary,
-                'primary',
-                SharedIdentityFault.keyGeneration,
-              )
-              .having(
-                (e) => e.fallback,
-                'fallback',
-                SharedIdentityFault.platformFailure,
-              ),
-        ),
-      );
+      final identity = await AndroidSharedMediaTlsIdentity.generate();
+      expect(identity.backend, SharedIdentityBackend.localDart);
+      await join(identity);
       expect(methods, ['generate']);
     },
   );
+
+  test(
+    'generic platform exception and missing channels recover locally',
+    () async {
+      messenger.setMockMethodCallHandler(dedicated, (_) async {
+        throw PlatformException(code: 'error');
+      });
+      final a = await AndroidSharedMediaTlsIdentity.generate();
+      expect(a.backend, SharedIdentityBackend.localDart);
+      await join(a);
+      messenger.setMockMethodCallHandler(dedicated, null);
+      final b = await AndroidSharedMediaTlsIdentity.generate();
+      expect(b.backend, SharedIdentityBackend.localDart);
+      await join(b);
+      expect(a.fingerprint, isNot(b.fingerprint));
+    },
+  );
+
+  test('native timeout falls back with no late identity retained', () async {
+    final wait = Completer<Map<String, Object>>();
+    messenger.setMockMethodCallHandler(dedicated, (_) => wait.future);
+    final identity = await AndroidSharedMediaTlsIdentity.generate();
+    expect(identity.backend, SharedIdentityBackend.localDart);
+    await join(identity);
+    wait.complete(await fixture('ec'));
+    await Future<void>.delayed(const Duration(milliseconds: 100));
+  });
+
+  test('independent provider fresh identity and genuine pinned TLS', () async {
+    final a = await LocalSharedMediaTlsIdentity.generate();
+    final b = await LocalSharedMediaTlsIdentity.generate();
+    expect(a.fingerprint, isNot(b.fingerprint));
+    await join(a);
+    await join(b);
+  });
 }

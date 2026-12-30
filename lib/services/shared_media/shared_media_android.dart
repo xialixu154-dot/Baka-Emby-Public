@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 
 import 'shared_media_server.dart';
+import 'shared_media_local_identity.dart';
 
 /// Android JCA produces a fresh EC identity, with RSA compatibility fallback.
 /// No stored private key, external network or plaintext transport is used.
@@ -87,29 +89,60 @@ abstract final class AndroidSharedMediaTlsIdentity {
     }
   }
 
+  // Bound a possibly unresponsive MethodChannel. Dispose an identity if a
+  // delayed reply arrives after the timeout; it must not be reused.
+  static Future<SharedMediaTlsIdentity> _boundedNative(bool rsaOnly) {
+    var expired = false;
+    final pending = _attempt(rsaOnly);
+    unawaited(
+      pending.then<void>((identity) {
+        if (expired) identity.discard();
+      }, onError: (Object _, StackTrace _) {}),
+    );
+    return pending.timeout(
+      const Duration(seconds: 4),
+      onTimeout: () {
+        expired = true;
+        throw const SharedMediaIdentityException(
+          SharedIdentityFault.platformTimeout,
+          SharedIdentityFault.notAttempted,
+        );
+      },
+    );
+  }
+
   static Future<SharedMediaTlsIdentity> generate() async {
     SharedMediaIdentityException first;
     try {
-      return await _attempt(false);
+      return await _boundedNative(false);
     } catch (error) {
       first = _failure(error);
     }
-    // The native implementation already attempts EC then RSA if generation
-    // fails. Retry RSA only when the channel delivered a rejected payload/TLS
-    // key; never repeatedly regenerate if the platform itself failed.
-    if (first.primary != SharedIdentityFault.invalidPayload &&
-        first.primary != SharedIdentityFault.tlsContext) {
-      throw first;
+    // Native Java normally already tries EC and RSA. A malformed payload or
+    // TLS parse failure can be retried as explicit native RSA once.
+    if (first.primary == SharedIdentityFault.invalidPayload ||
+        first.primary == SharedIdentityFault.tlsContext) {
+      try {
+        return await _boundedNative(true);
+      } catch (error) {
+        final second = _failure(error);
+        first = SharedMediaIdentityException(
+          first.primary,
+          second.fallback == SharedIdentityFault.notAttempted
+              ? second.primary
+              : second.fallback,
+        );
+      }
     }
+    // Real device 0.2.47: platformFailure/notAttempted despite a valid group.
+    // A completely independent ephemeral P-256 implementation avoids both
+    // the MethodChannel and Android provider. Still fail closed on TLS error.
     try {
-      return await _attempt(true);
-    } catch (error) {
-      final second = _failure(error);
+      return await LocalSharedMediaTlsIdentity.generate();
+    } catch (_) {
       throw SharedMediaIdentityException(
         first.primary,
-        second.fallback == SharedIdentityFault.notAttempted
-            ? second.primary
-            : second.fallback,
+        SharedIdentityFault.localCrypto,
       );
     }
   }

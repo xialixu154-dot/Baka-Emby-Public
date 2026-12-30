@@ -484,6 +484,10 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
     try {
       identity = await AndroidSharedMediaTlsIdentity.generate();
       if (!current()) return;
+      _diagnostics.event(
+        ShareDiagnosticEvent.identityReady,
+        identityBackend: identity.backend,
+      );
       stage = host.SharedMediaStartStage.address;
       final address = InternetAddress.tryParse(addr);
       if (address == null) throw const OfflinePairingException();
@@ -712,6 +716,10 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
       stage = host.SharedMediaStartStage.identity;
       identity = await AndroidSharedMediaTlsIdentity.generate();
       if (!current()) return;
+      _diagnostics.event(
+        ShareDiagnosticEvent.identityReady,
+        identityBackend: identity.backend,
+      );
       final resumeKey = await SharedResumeKey.load();
       if (!current()) return;
       pending = await host.SharedMediaServer.start(

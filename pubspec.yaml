@@ -18,7 +18,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # In iOS, build-name is used as CFBundleShortVersionString while build-number used as CFBundleVersion.
 # Read more about iOS versioning at
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
-version: 0.2.47+59
+version: 0.2.48+60
 
 environment:
   sdk: '>=3.12.0 <4.0.0'
@@ -73,6 +73,7 @@ dependencies:
       ref: df73d230307caee2d1910f254eeacdc3d360c204
       path: screen_brightness
   crypto: ^3.0.7
+  pointycastle: 3.9.1
   ffi: ^2.2.0
   encrypt: ^5.0.3
   # 4.x migrates to the separate material_ui package.
