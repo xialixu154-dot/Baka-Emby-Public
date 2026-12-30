@@ -6,6 +6,54 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   testWidgets(
+    'shared detail selects season before selecting the exact episode',
+    (tester) async {
+      const first = SharedLibraryItem(
+        id: 'fixture-item-one',
+        title: '剧集',
+        episode: '第 1 集',
+        size: 100,
+        filename: 'a.mkv',
+        season: 1,
+      );
+      const second = SharedLibraryItem(
+        id: 'fixture-item-two',
+        title: '剧集',
+        episode: '第 1 集',
+        size: 100,
+        filename: 'b.mkv',
+        season: 2,
+      );
+      final selected = <String>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: SharedLibraryDetailPage(
+            initial: first,
+            entries: const [first, second],
+            watchFor: (_) => null,
+            onPlay: (item, _) async {
+              selected.add(item.id);
+            },
+            onReceive: (_) async {},
+          ),
+        ),
+      );
+      await tester.tap(find.text('选集'));
+      await tester.pumpAndSettle();
+      expect(find.text('第 2 季 · 第 1 集'), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('shared-season-select')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('第 2 季').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('第 2 季 · 第 1 集'));
+      await tester.pumpAndSettle();
+      expect(selected, isEmpty);
+      await tester.tap(find.text('播放'));
+      await tester.pumpAndSettle();
+      expect(selected, ['fixture-item-two']);
+    },
+  );
+  testWidgets(
     'shared details do not autoplay; group selects explicit item and preserves resume',
     (tester) async {
       const a = SharedLibraryItem(

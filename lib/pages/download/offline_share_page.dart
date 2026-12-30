@@ -951,6 +951,7 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
           title: item.title,
           episode: item.episode,
           season: item.season,
+          groupIdentity: guest.sharedImportGroupIdentity(client, item),
         ),
       );
       if (mounted && !_leaving)

@@ -33,6 +33,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'package:baka/services/download/download_bandwidth_governor.dart';
+import 'package:baka/services/download/emby_download_task.dart';
 import 'package:baka/services/download/download_foreground_bridge.dart';
 
 late DownloadService downloads;
@@ -249,6 +250,12 @@ class DownloadService {
         if (_closed) return;
         if (url == null || url.isEmpty) continue;
         final episode = request.episodes[index].title;
+        final keys = request.metadata['historyEpisodeKeys'];
+        final episodeKey = webDavScope != null && keys is List && index < keys.length
+            ? keys[index] : null;
+        final exactEpisode = episodeKey is String
+            ? RegExp(r'^s(\d{1,3})e(\d{1,4})$').firstMatch(episodeKey)
+            : null;
         final kind = webDavScope != null
             ? DownloadTaskKind.file
             : DownloadTask.inferKind(url);
@@ -278,7 +285,10 @@ class DownloadService {
             thumbnail: cover,
             bgmId: bgmId,
             episodeIndex: index + 1,
-            episodeNumber: numbering.numberAt(index),
+            episodeNumber: exactEpisode == null ? numbering.numberAt(index)
+                : int.tryParse(exactEpisode.group(2)!),
+            seasonNumber: exactEpisode == null ? null
+                : int.tryParse(exactEpisode.group(1)!),
             kind: kind,
             webDavScope: webDavScope,
             groupKey:
@@ -403,24 +413,11 @@ class DownloadService {
     }
   }
 
-  String _owner(EmbyAccount a) => sha256
-      .convert(utf8.encode(jsonEncode([a.server.toString(), a.user])))
-      .toString();
+  String _owner(EmbyAccount a) => embyDownloadOwner(a);
 
   Future<bool> enqueueEmby(EmbyAccount a, EmbyItem item) async {
     await init();
-    final key = 'emby://${_owner(a)}/${Uri.encodeComponent(item.id)}';
-    final id = sha256.convert(utf8.encode(key)).toString();
-    return addTasks([
-          DownloadTask(
-            id: id,
-            url: key,
-            filename: 'emby-$id.video',
-            title: item.title,
-            kind: DownloadTaskKind.file,
-          ),
-        ]) >
-        0;
+    return addTasks([createEmbyDownloadTask(a,item)]) > 0;
   }
 
   Future<EmbyAccount?> _embyAccount(DownloadTask task) async {
@@ -691,7 +688,7 @@ class DownloadService {
   Future<Directory> sharedImportDirectory() async =>
       Directory(_paths.join((await _downloadDirectory()).path, 'offline_received')).create(recursive: true);
 
-  Future<bool> importVerifiedSharedFile({required String path, required String stableId, required String title, String? episode, int? season}) async {
+  Future<bool> importVerifiedSharedFile({required String path, required String stableId, required String title, String? episode, int? season, String? groupIdentity}) async {
     await init();
     final root = await sharedImportDirectory();
     final file = File(path);
@@ -703,9 +700,16 @@ class DownloadService {
     if (size <= 0) return false;
     final id = sha256.convert(utf8.encode(stableId)).toString();
     if (_keys.containsKey('shared-import:$id')) return true;
+    final n=episode==null ? null : RegExp(r'^第\s*(\d{1,4})\s*集$').firstMatch(episode);
+    final number=n==null ? null : int.tryParse(n.group(1)!);
+    final validSeason=season!=null&&season>=0&&season<=999 ? season : null;
+    final group=groupIdentity!=null&&RegExp(r'^[a-f0-9]{64}$').hasMatch(groupIdentity)
+        ? 'shared-group:$groupIdentity' : null;
     return addTasks([DownloadTask(id: 'shared-import:$id', url: 'shared-import://$id',
-      filename: _paths.basename(canonical), title: title, subtitle: episode,
-      episodeIndex: int.tryParse(episode ?? ''), filePath: canonical,
+      filename: _paths.basename(canonical), title: title,
+      subtitle: validSeason!=null&&number!=null ? '季 $validSeason · 集 $number' : episode,
+      episodeIndex: number, episodeNumber: number, seasonNumber: validSeason,
+      groupKey: group, filePath: canonical,
       status: DownloadStatus.completed, completedAt: DateTime.now(),
       progress: (bytes: size, total: size, fraction: 1.0))]) == 1;
   }

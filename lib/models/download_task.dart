@@ -26,6 +26,7 @@ class DownloadTask {
   final int? bgmId;
   final int? episodeIndex;
   final int? episodeNumber;
+  final int? seasonNumber;
   final DownloadTaskKind kind;
   // Opaque key only; credentials are reloaded from the saved source.
   final String? webDavScope;
@@ -35,7 +36,11 @@ class DownloadTask {
   String? partialPath;
   int? partialCompleteLength;
   String get collectionKey {
-    if (groupKey != null && groupKey!.isNotEmpty) return groupKey!;
+    if (groupKey != null &&
+        groupKey!.isNotEmpty &&
+        !id.startsWith('_local_0_') &&
+        !groupKey!.startsWith('series:_local_0_'))
+      return groupKey!;
     // Legacy records with a real source-specific series prefix may still be
     // grouped. Ambiguous local id=0 and Emby's item hashes stay separate.
     final episode = episodeIndex;
@@ -84,6 +89,7 @@ class DownloadTask {
     this.bgmId,
     this.episodeIndex,
     this.episodeNumber,
+    this.seasonNumber,
     DownloadTaskKind? kind,
     this.webDavScope,
     this.groupKey,
@@ -122,6 +128,7 @@ class DownloadTask {
     'bgmId': bgmId,
     'episodeIndex': episodeIndex,
     'episodeNumber': episodeNumber,
+    if (seasonNumber != null) 'seasonNumber': seasonNumber,
     'kind': kind.name,
     if (webDavScope != null) 'webDavScope': webDavScope,
     if (groupKey != null) 'groupKey': groupKey,
@@ -153,6 +160,12 @@ class DownloadTask {
     episodeNumber: json.containsKey('episodeNumber')
         ? json['episodeNumber']
         : json['episodeIndex'],
+    seasonNumber:
+        json['seasonNumber'] is int &&
+            json['seasonNumber'] >= 0 &&
+            json['seasonNumber'] <= 999
+        ? json['seasonNumber'] as int
+        : null,
     kind: _kinds[json['kind']],
     webDavScope: json['webDavScope'] as String?,
     groupKey: json['groupKey'] as String?,

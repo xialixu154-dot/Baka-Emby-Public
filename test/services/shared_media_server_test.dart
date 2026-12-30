@@ -78,6 +78,7 @@ SharedLibraryItem item(
   File file, {
   String title = '影片',
   int? size,
+  String? groupKey,
   bool Function()? authorized,
 }) => SharedLibraryItem(
   filePath: file.path,
@@ -85,6 +86,7 @@ SharedLibraryItem item(
   episode: '第 1 集',
   filename: p.basename(file.path),
   expectedSize: size,
+  groupKey: groupKey,
   isStillAuthorized: authorized ?? () => true,
 );
 Future<SharedMediaServer> start(
@@ -651,7 +653,7 @@ void main() {
     final source = await File(p.join(root.path, 'reconnect.mkv')).writeAsBytes(bytes);
     final directory = Directory(p.join(root.path, 'received'));
     final key = List<int>.generate(32, (i) => i + 1);
-    final first = await start(root, [item(source)], resumeKey: key);
+    final first = await start(root, [item(source,groupKey:'explicit-private-series')], resumeKey: key);
     addTearDown(first.stop);
     CountingSharedClient connect(SharedMediaServer server) => CountingSharedClient(
       guest.SharedLibraryPairing.fromJson(server.pairing.toJson(), allowLoopbackForTesting: true));
@@ -672,7 +674,7 @@ void main() {
     expect(await oldPartial.length(), kept);
     await a.close(); await first.stop();
 
-    final second = await start(root, [item(source)], resumeKey: key);
+    final second = await start(root, [item(source,groupKey:'explicit-private-series')], resumeKey: key);
     addTearDown(second.stop);
     final b = connect(second); addTearDown(b.close);
     final fresh = (await b.list()).single;
@@ -680,6 +682,11 @@ void main() {
     expect(b.pairing.fingerprint, isNot(a.pairing.fingerprint));
     expect(fresh.resumeId, old.resumeId);
     expect(fresh.resumeRevision, old.resumeRevision);
+    expect(fresh.group, isNot(old.group));
+    expect(fresh.resumeGroup, old.resumeGroup);
+    expect(fresh.resumeGroup, isNotNull);
+    expect(guest.sharedImportGroupIdentity(b,fresh),guest.sharedImportGroupIdentity(a,old));
+    expect(fresh.resumeGroup,isNot(contains('explicit-private-series')));
     expect(OfflineSharedTransfer.stableId(b, fresh), id);
     final digest = await b.readPrefixDigest(fresh, 0, chunk);
     expect(digest, sha256.convert(sha256.convert(bytes.sublist(0, chunk)).bytes).toString());

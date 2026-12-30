@@ -270,8 +270,9 @@ class _Entry {
     this.group,
     this.resumeId,
     this.resumeRevision,
+    this.resumeGroup,
   });
-  final String? group, resumeId, resumeRevision;
+  final String? group, resumeId, resumeRevision, resumeGroup;
   final String id;
   final SharedLibraryItem item;
   final String path;
@@ -280,6 +281,7 @@ class _Entry {
   Map<String, dynamic> metadata() => {
     'id': id,
     if (group != null) 'group': group,
+    if (group != null && resumeGroup != null) 'resumeGroup': resumeGroup,
     if (resumeId != null && resumeRevision != null) ...{
       'resumeId': resumeId,
       'resumeRevision': resumeRevision,
@@ -405,6 +407,9 @@ class SharedMediaServer {
           path.$2.size,
           path.$2.modified,
           group: group,
+          resumeGroup: key == null || key.isEmpty
+              ? null
+              : opaqueResume(['group-v1', key]),
           // Path identifies the app-owned slot, revision identifies the
           // representation. Neither raw path, mtime nor key leaves the host.
           resumeId: opaqueResume(['slot-v1', path.$1]),

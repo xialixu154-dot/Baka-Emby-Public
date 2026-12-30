@@ -59,9 +59,12 @@ void main() {
     final dir = await service.sharedImportDirectory();
     final received = await File('${dir.path}/received.mp4').writeAsBytes([5,6]);
     expect(await service.importVerifiedSharedFile(path: received.path,
-      stableId: 'example', title: 'received'), true);
-    expect(service.tasks.where((t) => t.title == 'received').single.status,
-      DownloadStatus.completed);
+      stableId: 'example', title: 'received', episode: '第 4 集', season: 2, groupIdentity: List.filled(64,'a').join()), true);
+    final imported=service.tasks.where((t)=>t.title=='received').single;
+    expect(imported.status, DownloadStatus.completed);
+    expect(imported.seasonNumber,2);
+    expect(imported.episodeNumber,4);
+    expect(imported.collectionKey,'shared-group:'+List.filled(64,'a').join());
     expect(await service.importVerifiedSharedFile(path: task.filePath!,
       stableId: 'outside', title: 'outside'), false);
   });

@@ -32,7 +32,9 @@ List<SharedLibraryItem> downloadShareCandidates(
         filePath: path,
         title: task.title,
         filename: paths.basename(path),
-        season: explicit == null ? null : int.tryParse(explicit.group(1)!),
+        season:
+            task.seasonNumber ??
+            (explicit == null ? null : int.tryParse(explicit.group(1)!)),
         episode: explicit != null
             ? '第 ${explicit.group(2)} 集'
             : number != null && number >= 0
@@ -40,7 +42,11 @@ List<SharedLibraryItem> downloadShareCandidates(
             : subtitle == null || subtitle.isEmpty
             ? null
             : sharedMediaLabel(subtitle, fallback: '分集', limit: 100),
-        groupKey: task.groupKey,
+        groupKey:
+            task.id.startsWith('_local_0_') ||
+                task.groupKey?.startsWith('series:_local_0_') == true
+            ? null
+            : task.groupKey,
         expectedSize: task.progress.value.bytes > 0
             ? task.progress.value.bytes
             : null,

@@ -88,6 +88,7 @@ class SharedLibraryItem {
     this.group,
     this.resumeId,
     this.resumeRevision,
+    this.resumeGroup,
   });
   factory SharedLibraryItem._fromJson(Map<dynamic, dynamic> row) {
     final id = row['id'];
@@ -99,6 +100,7 @@ class SharedLibraryItem {
     final group = row['group'];
     final resumeId = row['resumeId'];
     final resumeRevision = row['resumeRevision'];
+    final resumeGroup = row['resumeGroup'];
     bool text(Object? s, int max) =>
         s is String &&
         s.length <= max &&
@@ -107,6 +109,11 @@ class SharedLibraryItem {
         !_safeId.hasMatch(id) ||
         (group != null && (group is! String || !_safeId.hasMatch(group))) ||
         (resumeId == null) != (resumeRevision == null) ||
+        (resumeGroup != null &&
+            (group == null ||
+                resumeId == null ||
+                resumeGroup is! String ||
+                !_certFingerprint.hasMatch(resumeGroup))) ||
         (resumeId != null &&
             (resumeId is! String || !_certFingerprint.hasMatch(resumeId))) ||
         (resumeRevision != null &&
@@ -136,12 +143,30 @@ class SharedLibraryItem {
       group: group as String?,
       resumeId: resumeId as String?,
       resumeRevision: resumeRevision as String?,
+      resumeGroup: resumeGroup as String?,
     );
   }
   final String id, title, episode, filename;
   final int size;
   final int? season;
-  final String? group, resumeId, resumeRevision;
+  final String? group, resumeId, resumeRevision, resumeGroup;
+}
+
+/// Group provenance only. It never grants access to any file or peer.
+String? sharedImportGroupIdentity(
+  SharedLibraryClient client,
+  SharedLibraryItem item,
+) {
+  if (item.group == null) return null;
+  return sha256
+      .convert(
+        utf8.encode(
+          item.resumeGroup != null
+              ? 'shared-group-v2:${item.resumeGroup}'
+              : 'shared-group-v1:${client.pairing.fingerprint}:${item.group}',
+        ),
+      )
+      .toString();
 }
 
 String sharedHistoryIdentity(

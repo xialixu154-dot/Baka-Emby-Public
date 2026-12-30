@@ -57,6 +57,7 @@ class _ImportFixture extends DownloadService {
     required String title,
     String? episode,
     int? season,
+    String? groupIdentity,
   }) async {
     expect(offlineShareTransferActive, isTrue);
     expect(File(path).readAsBytesSync(), expected);

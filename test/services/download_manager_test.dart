@@ -582,6 +582,8 @@ void main() {
     final same = row('c_1', group: first.collectionKey);
     expect(first.collectionKey, same.collectionKey);
     expect(first.collectionKey, isNot(other.collectionKey));
+    expect(row('_local_0_1',group:'series:_local_0_:1').collectionKey,
+      isNot(row('_local_0_2',group:'series:_local_0_:1').collectionKey));
     expect(
       DownloadTask.fromJson(first.toJson()).collectionKey,
       first.collectionKey,

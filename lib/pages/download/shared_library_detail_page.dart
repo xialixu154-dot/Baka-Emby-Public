@@ -35,33 +35,79 @@ class _SharedLibraryDetailPageState extends State<SharedLibraryDetailPage> {
     i.episode.isEmpty ? i.filename : i.episode,
   ].join(' · ');
   Future<void> _choose() async {
+    final seasons = widget.entries.map((item) => item.season).toSet().toList()
+      ..sort((a, b) => (a ?? 10000).compareTo(b ?? 10000));
+    String seasonKey(int? season) => season?.toString() ?? 'unknown';
+    String seasonLabel(int? season) => season == null ? '季数未知' : '第 $season 季';
+    var selectedSeason = _selected.season;
     final selected = await showModalBottomSheet<SharedLibraryItem>(
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      builder: (_) => SizedBox(
-        height: MediaQuery.sizeOf(context).height * .62,
-        child: Column(
-          children: [
-            const ListTile(title: Text('选择已共享剧集')),
-            Expanded(
-              child: ListView.builder(
-                itemCount: widget.entries.length,
-                itemBuilder: (ctx, i) {
-                  final item = widget.entries[i];
-                  return ListTile(
-                    title: Text(_label(item)),
-                    subtitle: Text(_size(item.size)),
-                    trailing: item.id == _selected.id
-                        ? const Icon(Icons.check)
-                        : null,
-                    onTap: () => Navigator.pop(ctx, item),
-                  );
-                },
-              ),
+      builder: (_) => StatefulBuilder(
+        builder: (sheet, refresh) {
+          final visible = seasons.length <= 1
+              ? widget.entries
+              : widget.entries
+                    .where((i) => i.season == selectedSeason)
+                    .toList();
+          return SizedBox(
+            height: MediaQuery.sizeOf(sheet).height * .62,
+            child: Column(
+              children: [
+                const ListTile(title: Text('选择已共享剧集')),
+                if (seasons.length > 1)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: Row(
+                      children: [
+                        const Text('季'),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: DropdownButton<String>(
+                            key: const ValueKey('shared-season-select'),
+                            value: seasonKey(selectedSeason),
+                            isExpanded: true,
+                            items: [
+                              for (final season in seasons)
+                                DropdownMenuItem(
+                                  value: seasonKey(season),
+                                  child: Text(seasonLabel(season)),
+                                ),
+                            ],
+                            onChanged: (key) {
+                              if (key != null)
+                                refresh(
+                                  () => selectedSeason = key == 'unknown'
+                                      ? null
+                                      : int.parse(key),
+                                );
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                Expanded(
+                  child: ListView.builder(
+                    itemCount: visible.length,
+                    itemBuilder: (ctx, i) {
+                      final item = visible[i];
+                      return ListTile(
+                        title: Text(_label(item)),
+                        subtitle: Text(_size(item.size)),
+                        trailing: item.id == _selected.id
+                            ? const Icon(Icons.check)
+                            : null,
+                        onTap: () => Navigator.pop(ctx, item),
+                      );
+                    },
+                  ),
+                ),
+              ],
             ),
-          ],
-        ),
+          );
+        },
       ),
     );
     if (mounted && selected != null) setState(() => _selected = selected);
