@@ -66,6 +66,7 @@ internal class OfflineP2pBridge(
 
     private var revision = 0L
     private var receiveStopRevision = 0L
+    private var guestProviding = false
     private var lastEmitted: Map<String, Any?>? = null
     private var epoch = 0L
     private var query = 0L
@@ -175,7 +176,7 @@ internal class OfflineP2pBridge(
             if (disposed) return
             when (intent.action) {
                 OfflineShareForegroundService.USER_STOPPED -> {
-                    if (role == "host") beginCleanup("userStopped")
+                    if (role == "host" || guestProviding) beginCleanup("userStopped")
                     else if (role == "guest") {
                         receiveStopRevision++
                         emit()
@@ -297,11 +298,25 @@ internal class OfflineP2pBridge(
                 "discoverPeers" -> discover(call.argument<String>("pairingNonce"), result)
                 "advertisePairing" -> advertisePairing(call.argument<String>("pairingNonce"), result)
                 "beginReceive" -> {
-                    if (role == "guest" && groupFormed && !groupOwner && phase == "connected" && wifiPermission()) startForeground(receiving = true)
+                    if (role == "guest" && !guestProviding && groupFormed && !groupOwner && phase == "connected" && wifiPermission()) startForeground(receiving = true)
                     reply(result)
                 }
                 "endReceive" -> {
-                    if (role == "guest") stopForeground()
+                    if (role == "guest" && !guestProviding) stopForeground()
+                    reply(result)
+                }
+                // A Wi-Fi Direct client may be the media provider. Group
+                // ownership does not determine which phone serves the file.
+                "beginProvide" -> {
+                    if (role == "guest" && groupFormed && !groupOwner &&
+                        phase == "connected" && localAddress != null && wifiPermission()) {
+                        guestProviding = true
+                        startForeground(receiving = false)
+                    }
+                    reply(result)
+                }
+                "endProvide" -> {
+                    if (role == "guest" && guestProviding) stopForeground()
                     reply(result)
                 }
                 "availableBytes" -> {
@@ -704,6 +719,7 @@ internal class OfflineP2pBridge(
     }
 
     private fun stopForeground() {
+        guestProviding = false
         OfflineShareForegroundService.allowStart = false
         try { app.stopService(Intent(app, OfflineShareForegroundService::class.java)) }
         catch (_: Exception) { }

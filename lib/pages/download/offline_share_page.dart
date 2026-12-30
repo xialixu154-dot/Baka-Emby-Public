@@ -4,6 +4,9 @@ import 'dart:io';
 import 'package:baka/app/navigation.dart';
 import 'package:baka/services/download/download_manager.dart';
 import 'package:baka/services/offline_share/offline_p2p.dart';
+import 'package:baka/services/offline_share/offline_control_route.dart';
+import 'package:baka/services/offline_share/offline_pairing_control.dart';
+import 'package:baka/services/offline_share/offline_pairing_roles.dart';
 import 'package:baka/services/offline_share/offline_share_invite.dart';
 import 'package:baka/services/offline_share/offline_shared_transfer.dart';
 import 'package:baka/services/shared_media/shared_media_android.dart';
@@ -18,13 +21,28 @@ import 'package:qr_flutter/qr_flutter.dart';
 /// Explicit, nearby-only sharing. No router, external network, upload,
 /// remote subscription, or full movie copy on the receiving handset.
 class OfflineSharePage extends StatefulWidget {
-  const OfflineSharePage({super.key,this.p2p,this.startScanning=false,this.startHosting=false,
-    this.scanCodeOverride,this.clientFactory,this.downloadServiceOverride});
+  const OfflineSharePage({
+    super.key,
+    this.p2p,
+    this.startScanning = false,
+    this.startHosting = false,
+    this.scanCodeOverride,
+    this.clientFactory,
+    this.controlClientFactory,
+    this.downloadServiceOverride,
+  });
   final OfflineP2p? p2p;
-  final bool startScanning,startHosting;
-  @visibleForTesting final Future<String?> Function()? scanCodeOverride;
-  @visibleForTesting final guest.SharedLibraryClient Function(guest.SharedLibraryPairing)? clientFactory;
-  @visibleForTesting final DownloadService? downloadServiceOverride;
+  final bool startScanning, startHosting;
+  @visibleForTesting
+  final Future<String?> Function()? scanCodeOverride;
+  @visibleForTesting
+  final guest.SharedLibraryClient Function(guest.SharedLibraryPairing)?
+  clientFactory;
+  @visibleForTesting
+  final OfflinePairingControlClient Function(OfflineControlInvite)?
+  controlClientFactory;
+  @visibleForTesting
+  final DownloadService? downloadServiceOverride;
 
   @override
   State<OfflineSharePage> createState() => _OfflineSharePageState();
@@ -46,12 +64,25 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
   int _generation = 0;
   int _shareCount = 0;
   OfflineShareInvite? _invite;
-  bool _autoAttempted=false,_authenticating=false;
+  OfflineControlRoute? _controlRoute;
+  OfflinePairingControlServer? _controlServer;
+  OfflinePairingControlClient? _controlClient;
+  Map<String, dynamic>? _roleStatus;
+  Timer? _roleTimer;
+  bool _roleBusy = false, _mediaAttempted = false, _stopping = false;
+  bool get _modern => _mode == _Mode.host || _controlRoute != null;
+  bool get _canProvide =>
+      _controlServer?.roles.canProvide == true ||
+      _controlClient?.canProvide == true;
+  bool get _canReceive =>
+      _controlServer?.roles.canReceive == true ||
+      _controlClient?.canReceive == true;
+  bool _autoAttempted = false, _authenticating = false;
   SharedTransferControl? _transfer;
   String? _transferId;
-  int _received=0,_transferSize=0;
+  int _received = 0, _transferSize = 0;
   String? _transferStatus;
-  final _receivedItems=<String>{};
+  final _receivedItems = <String>{};
 
   @override
   void initState() {
@@ -59,9 +90,11 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
     _sub = _p2p.states.listen(_stateChanged);
     unawaited(_refresh());
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if(!mounted)return;
-      if(widget.startScanning)unawaited(_scanPair());
-      else if(widget.startHosting)unawaited(_begin(_Mode.host));
+      if (!mounted) return;
+      if (widget.startScanning)
+        unawaited(_scanPair());
+      else if (widget.startHosting)
+        unawaited(_begin(_Mode.host));
     });
   }
 
@@ -75,12 +108,12 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
 
   void _stateChanged(OfflineP2pState next) {
     if (!mounted || _leaving) return;
-    final stopReception=next.receiveStopRevision>_state.receiveStopRevision;
-    setState((){
-      _state=next;
-      if(stopReception && _transfer!=null){
+    final stopReception = next.receiveStopRevision > _state.receiveStopRevision;
+    setState(() {
+      _state = next;
+      if (stopReception && _transfer != null) {
         _transfer!.pause();
-        _transferStatus='通知栏已暂停接收，影片仍可播放';
+        _transferStatus = '通知栏已暂停接收，影片仍可播放';
       }
     });
     if (next.phase == OfflineP2pPhase.connected &&
@@ -88,12 +121,18 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
         next.groupOwnerAddress != null) {
       if (_mode == _Mode.host &&
           next.isGroupOwner &&
-          _server == null &&
+          _controlServer == null &&
+          !_stopping &&
           !_starting &&
           _error == null) {
-        unawaited(_startServer());
+        unawaited(_startControl());
       }
-    } else if ((_server != null || _client != null || _authenticating || _starting) &&
+    } else if ((_server != null ||
+            _client != null ||
+            _controlServer != null ||
+            _controlClient != null ||
+            _authenticating ||
+            _starting) &&
         (!next.groupFormed ||
             next.phase == OfflineP2pPhase.disconnecting ||
             next.phase == OfflineP2pPhase.idle ||
@@ -105,13 +144,49 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
     }
     _advanceInvite();
   }
-  void _advanceInvite(){
-    final invite=_invite;
-    if(!mounted||_leaving||_mode!=_Mode.guest||invite==null||_busy||_authenticating||_client!=null)return;
-    if(_state.guestConnected){unawaited(_authenticate(invite));return;}
-    if(!_autoAttempted&&_state.phase==OfflineP2pPhase.discovering){
-      final peer=invite.selectPeer(_state);
-      if(peer!=null){_autoAttempted=true;unawaited(_connect(peer));}
+
+  void _advanceInvite() {
+    final route = _controlRoute;
+    if (route != null) {
+      if (!mounted ||
+          _leaving ||
+          _mode != _Mode.guest ||
+          _busy ||
+          _authenticating ||
+          _controlClient != null ||
+          _error != null)
+        return;
+      if (_state.guestConnected) {
+        unawaited(_joinControl(route));
+      } else if (!_autoAttempted &&
+          _state.phase == OfflineP2pPhase.discovering) {
+        final peer = route.selectPeer(_state);
+        if (peer != null) {
+          _autoAttempted = true;
+          unawaited(_connect(peer));
+        }
+      }
+      return;
+    }
+    final invite = _invite;
+    if (!mounted ||
+        _leaving ||
+        _mode != _Mode.guest ||
+        invite == null ||
+        _busy ||
+        _authenticating ||
+        _client != null)
+      return;
+    if (_state.guestConnected) {
+      unawaited(_authenticate(invite));
+      return;
+    }
+    if (!_autoAttempted && _state.phase == OfflineP2pPhase.discovering) {
+      final peer = invite.selectPeer(_state);
+      if (peer != null) {
+        _autoAttempted = true;
+        unawaited(_connect(peer));
+      }
     }
   }
 
@@ -143,25 +218,11 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
       _busy = true;
       _error = null;
       _mode = mode;
-      if(mode==_Mode.guest)_autoAttempted=false;
+      if (mode == _Mode.guest) _autoAttempted = false;
     });
     try {
-      if (mode == _Mode.host) {
-        await _downloads.init();
-        final candidates = downloadShareCandidates(
-          _downloads.tasks,
-          isTaskStillOwned: (t) => _downloads.tasks.contains(t),
-        );
-        if (candidates.isEmpty) {
-          if (mounted)
-            setState(() {
-              _error = '没有可共享的完整影片，请先完成下载';
-              _mode = _Mode.choose;
-            });
-          return;
-        }
-        _shareCount = candidates.length;
-      }
+      // Displaying a pairing QR does not mean this device must provide
+      // files. Either paired device can choose the provider role later.
       if (!await _permission() || !mounted || _leaving) return;
       if (mode == _Mode.host && !_state.notificationPermissionGranted) {
         // Host may run with screen off only while the user explicitly shares.
@@ -173,7 +234,9 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
       if (!mounted || _leaving) return;
       final next = mode == _Mode.host
           ? await _p2p.createGroup()
-          : await _p2p.discoverPeers(pairingNonce:_invite?.nonce);
+          : await _p2p.discoverPeers(
+              pairingNonce: _controlRoute?.nonce ?? _invite?.nonce,
+            );
       _stateChanged(next);
     } catch (_) {
       if (mounted) setState(() => _error = '无法建立手机直连，请重试');
@@ -183,39 +246,221 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
     }
   }
 
-  Future<void> _startServer() async {
-    if (_starting || _server != null || _leaving) return;
+  Future<void> _startControl() async {
+    if (_starting || _controlServer != null || _leaving) return;
     final addr = _state.groupOwnerAddress;
-    if (addr == null || !_state.groupFormed || !_state.isGroupOwner) return;
+    if (addr == null || !_state.hostReady) return;
     setState(() {
       _starting = true;
       _error = null;
     });
     final generation = ++_generation;
-    bool current() => mounted &&
+    bool current() =>
+        mounted &&
         !_leaving &&
         generation == _generation &&
         _mode == _Mode.host &&
-        _state.groupFormed &&
-        _state.isGroupOwner &&
+        _state.hostReady &&
         _state.groupOwnerAddress == addr;
-    var stage = host.SharedMediaStartStage.identity;
-    host.SharedMediaServer? pending;
     host.SharedMediaTlsIdentity? identity;
+    OfflinePairingControlServer? server;
+    var stage = host.SharedMediaStartStage.identity;
     try {
       identity = await AndroidSharedMediaTlsIdentity.generate();
-      stage = host.SharedMediaStartStage.storage;
-      final root = await getApplicationDocumentsDirectory();
       if (!current()) return;
+      stage = host.SharedMediaStartStage.address;
+      final address = InternetAddress.tryParse(addr);
+      if (address == null) throw const OfflinePairingException();
+      server = await OfflinePairingControlServer.start(
+        groupOwnerAddress: address,
+        identity: identity,
+        isCurrent: current,
+      );
+      if (!current()) {
+        await server.stop();
+        return;
+      }
+      setState(() => _controlServer = server);
+      unawaited(
+        _p2p.advertisePairing(server.invite.fingerprint.substring(0, 32)),
+      );
+      _startRolePolling();
+    } catch (error) {
+      await server?.stop();
+      if (current()) {
+        final failure = error is host.SharedMediaStartException
+            ? error
+            : host.SharedMediaStartException(stage);
+        setState(() => _error = failure.message);
+      }
+    } finally {
+      identity?.discard();
+      if (mounted) setState(() => _starting = false);
+    }
+  }
+
+  Future<void> _joinControl(OfflineControlRoute route) async {
+    if (_authenticating || _controlClient != null || _leaving) return;
+    if (!route.acceptsConnectedGroup(_state)) {
+      setState(() => _error = '已连接的手机与扫码信息不一致，请重新配对');
+      _autoAttempted = true;
+      await _p2p.disconnect();
+      return;
+    }
+    final generation = ++_generation;
+    setState(() {
+      _authenticating = true;
+      _error = null;
+    });
+    final client =
+        widget.controlClientFactory?.call(route.invite) ??
+        OfflinePairingControlClient(route.invite);
+    try {
+      final status = await client.call('join');
+      if (!mounted ||
+          _leaving ||
+          generation != _generation ||
+          !identical(route, _controlRoute) ||
+          !route.acceptsConnectedGroup(_state)) {
+        client.close();
+        return;
+      }
+      setState(() {
+        _controlClient = client;
+        _roleStatus = status;
+      });
+      _startRolePolling();
+    } catch (_) {
+      client.close();
+      if (mounted && !_leaving && generation == _generation) {
+        setState(() => _error = '安全配对失败，请重新扫码');
+        await _p2p.disconnect();
+      }
+    } finally {
+      if (mounted) setState(() => _authenticating = false);
+    }
+  }
+
+  void _startRolePolling() {
+    _roleTimer?.cancel();
+    _roleTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      // Fast during confirmation, slower once media is usable.
+      if ((_server != null || _client != null) && timer.tick % 5 != 0) return;
+      if (!_leaving && mounted) unawaited(_roleAction());
+    });
+  }
+
+  Future<void> _roleAction({
+    OfflineMediaRole? choice,
+    bool confirm = false,
+  }) async {
+    if (_roleBusy || _leaving || !mounted || !_state.connected) return;
+    final owner = _controlServer, scanner = _controlClient;
+    if (owner == null && scanner == null) return;
+    if (owner != null &&
+        !owner.paired &&
+        !{
+          OfflineRolePhase.cancelled,
+          OfflineRolePhase.expired,
+        }.contains(owner.roles.phase))
+      return;
+    final generation = _generation;
+    setState(() => _roleBusy = true);
+    try {
+      if (owner != null) {
+        if (choice != null) owner.chooseLocal(choice);
+        // Confirm exactly the role revision rendered to the user, never a
+        // new unseen choice arriving between the button render and tap.
+        final shownRevision = _roleStatus?['revision'];
+        if (confirm && shownRevision is int) owner.confirmLocal(shownRevision);
+        final status = <String, dynamic>{
+          ...owner.roles.status(),
+          'code': owner.confirmationCode,
+        };
+        if (mounted && generation == _generation)
+          setState(() => _roleStatus = status);
+      } else if (scanner != null) {
+        final revision = _roleStatus?['revision'];
+        final status = choice != null && revision is int
+            ? await scanner.call('choose', revision: revision, role: choice)
+            : confirm && revision is int
+            ? await scanner.call('confirm', revision: revision)
+            : await scanner.call('status');
+        if (!mounted || _leaving || generation != _generation) return;
+        setState(() => _roleStatus = status);
+      }
+      if (!mounted || _leaving || generation != _generation) return;
+      if (const {'cancelled', 'expired'}.contains(_roleStatus?['state'])) {
+        throw const OfflinePairingException();
+      }
+      if (_canProvide && !_mediaAttempted) {
+        _mediaAttempted = true;
+        await _startConfirmedMedia(generation);
+      } else if (_canReceive && _client == null && !_mediaAttempted) {
+        final descriptor =
+            owner?.remoteMedia ??
+            (scanner != null && _roleStatus != null
+                ? scanner.receivedMedia(_roleStatus!)
+                : null);
+        if (descriptor != null) {
+          _mediaAttempted = true;
+          await _openConfirmedMedia(descriptor, generation);
+        }
+      }
+    } catch (_) {
+      if (mounted && !_leaving && generation == _generation) {
+        ++_generation;
+        await _closeTransport();
+        await _p2p.disconnect();
+        if (mounted) setState(() => _error = '安全配对已中断，请停止后重新连接');
+      }
+    } finally {
+      if (mounted && generation == _generation)
+        setState(() => _roleBusy = false);
+    }
+  }
+
+  Future<void> _startConfirmedMedia(int generation) async {
+    final addressText = _state.isGroupOwner
+        ? _state.groupOwnerAddress
+        : _state.localAddress;
+    bool current() =>
+        mounted &&
+        !_leaving &&
+        generation == _generation &&
+        _state.connected &&
+        _canProvide &&
+        addressText ==
+            (_state.isGroupOwner
+                ? _state.groupOwnerAddress
+                : _state.localAddress);
+    host.SharedMediaTlsIdentity? identity;
+    host.SharedMediaServer? pending;
+    var stage = host.SharedMediaStartStage.storage;
+    try {
+      if (!current()) return;
+      await _downloads.init();
+      final root = await getApplicationDocumentsDirectory();
       final candidates = downloadShareCandidates(
         _downloads.tasks,
         isTaskStillOwned: (t) => _downloads.tasks.contains(t),
       );
+      if (!current()) return;
       stage = host.SharedMediaStartStage.address;
-      final address = InternetAddress.tryParse(addr);
-      if (address == null) {
-        throw const host.SharedMediaStartException(host.SharedMediaStartStage.address);
+      final address = addressText == null
+          ? null
+          : InternetAddress.tryParse(addressText);
+      if (address == null)
+        throw const host.SharedMediaStartException(
+          host.SharedMediaStartStage.address,
+        );
+      if (!_state.isGroupOwner) {
+        _stateChanged(await _p2p.beginProvide());
+        if (!current()) return;
       }
+      stage = host.SharedMediaStartStage.identity;
+      identity = await AndroidSharedMediaTlsIdentity.generate();
+      if (!current()) return;
       pending = await host.SharedMediaServer.start(
         host: address,
         identity: identity,
@@ -227,23 +472,74 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
         await pending.stop();
         return;
       }
+      final owner = _controlServer, scanner = _controlClient;
+      if (owner != null) {
+        if (!owner.publishLocalMedia(pending.pairing))
+          throw const OfflinePairingException();
+      } else if (scanner != null) {
+        final status = await scanner.call(
+          'media',
+          revision: _roleStatus?['revision'] as int,
+          descriptor: pending.pairing,
+        );
+        if (status['state'] != 'ready' ||
+            status['mediaAccepted'] != true ||
+            !scanner.canProvide)
+          throw const OfflinePairingException();
+      } else {
+        throw const OfflinePairingException();
+      }
+      if (!current()) {
+        await pending.stop();
+        return;
+      }
       setState(() {
         _server = pending;
         _shareCount = pending!.itemCount;
         _error = null;
       });
-      unawaited(_p2p.advertisePairing(pending.pairing.fingerprint.substring(0,32)));
     } catch (error) {
       await pending?.stop();
       if (current()) {
+        if (!_state.isGroupOwner) await _p2p.endProvide();
         final failure = error is host.SharedMediaStartException
             ? error
             : host.SharedMediaStartException(stage);
-        setState(() => _error = failure.message);
+        if (mounted && generation == _generation)
+          setState(() => _error = failure.message);
       }
     } finally {
       identity?.discard();
-      if (mounted) setState(() => _starting = false);
+    }
+  }
+
+  Future<void> _openConfirmedMedia(
+    host.SharedMediaPairing descriptor,
+    int generation,
+  ) async {
+    guest.SharedLibraryClient? next;
+    try {
+      final pairing = guest.SharedLibraryPairing.fromJson(descriptor.toJson());
+      next =
+          widget.clientFactory?.call(pairing) ??
+          guest.SharedLibraryClient(pairing);
+      final list = await next.list();
+      if (!mounted ||
+          _leaving ||
+          generation != _generation ||
+          !_canReceive ||
+          !_state.connected) {
+        await next.close();
+        return;
+      }
+      setState(() {
+        _client = next;
+        _items = list;
+      });
+    } catch (_) {
+      await next?.close();
+      if (mounted && generation == _generation)
+        setState(() => _error = '无法读取对方片库，请重新连接');
     }
   }
 
@@ -264,44 +560,84 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
   }
 
   Future<void> _scanPair() async {
-    if(_busy||_leaving||_mode==_Mode.host)return;
-    final pairingCode=await (widget.scanCodeOverride?.call() ??
-      Navigator.of(context).push<String>(MaterialPageRoute(builder:(_)=>const _ShareCodeScanner())));
-    if(pairingCode==null||!mounted||_leaving)return;
-    try{
-      final invite=OfflineShareInvite.parse(pairingCode);
-      setState((){_invite=invite;_autoAttempted=false;_mode=_Mode.guest;_error=null;});
-      if(_state.guestConnected)_advanceInvite();else await _begin(_Mode.guest);
-    }catch(_){if(mounted)setState(()=>_error='无效共享配对码，请重新扫码');}
+    if (_busy || _leaving || _mode == _Mode.host) return;
+    final pairingCode =
+        await (widget.scanCodeOverride?.call() ??
+            Navigator.of(context).push<String>(
+              MaterialPageRoute(builder: (_) => const _ShareCodeScanner()),
+            ));
+    if (pairingCode == null || !mounted || _leaving) return;
+    try {
+      OfflineControlRoute? route;
+      OfflineShareInvite? invite;
+      try {
+        route = OfflineControlRoute.parse(pairingCode);
+      } catch (_) {
+        invite = OfflineShareInvite.parse(pairingCode);
+      }
+      setState(() {
+        _controlRoute = route;
+        _invite = invite;
+        _autoAttempted = false;
+        _mode = _Mode.guest;
+        _error = null;
+      });
+      if (_state.guestConnected)
+        _advanceInvite();
+      else
+        await _begin(_Mode.guest);
+    } catch (_) {
+      if (mounted) setState(() => _error = '无效共享配对码，请重新扫码');
+    }
   }
 
-  Future<void> _authenticate(OfflineShareInvite invite) async{
-    if(_busy||_authenticating||_leaving||_client!=null)return;
-    if(!invite.acceptsConnectedGroup(_state)){
-      setState(()=>_authenticating=true);
-      setState(()=>_error='已连接的手机与扫码信息不一致，请重新选择设备');
-      _autoAttempted=true;
-      try{await _p2p.disconnect();}finally{if(mounted)setState(()=>_authenticating=false);}
+  Future<void> _authenticate(OfflineShareInvite invite) async {
+    if (_busy || _authenticating || _leaving || _client != null) return;
+    if (!invite.acceptsConnectedGroup(_state)) {
+      setState(() => _authenticating = true);
+      setState(() => _error = '已连接的手机与扫码信息不一致，请重新选择设备');
+      _autoAttempted = true;
+      try {
+        await _p2p.disconnect();
+      } finally {
+        if (mounted) setState(() => _authenticating = false);
+      }
       return;
     }
-    final generation=++_generation;
-    setState((){_authenticating=true;_error=null;});
+    final generation = ++_generation;
+    setState(() {
+      _authenticating = true;
+      _error = null;
+    });
     guest.SharedLibraryClient? next;
-    try{
-      next=widget.clientFactory?.call(invite.pairing)??guest.SharedLibraryClient(invite.pairing);
-      final list=await next.list();
-      if(!mounted||_leaving||generation!=_generation||!identical(_invite,invite)||!invite.acceptsConnectedGroup(_state)){
-        await next.close();return;
+    try {
+      next =
+          widget.clientFactory?.call(invite.pairing) ??
+          guest.SharedLibraryClient(invite.pairing);
+      final list = await next.list();
+      if (!mounted ||
+          _leaving ||
+          generation != _generation ||
+          !identical(_invite, invite) ||
+          !invite.acceptsConnectedGroup(_state)) {
+        await next.close();
+        return;
       }
       await _client?.close();
-      setState((){_client=next;_items=list;});
-    }catch(_){
+      setState(() {
+        _client = next;
+        _items = list;
+      });
+    } catch (_) {
       await next?.close();
-      if(mounted&&!_leaving&&generation==_generation){
-        setState(()=>_error='共享身份验证失败，请确认手机并重新扫码');
-        _autoAttempted=true;await _p2p.disconnect();
+      if (mounted && !_leaving && generation == _generation) {
+        setState(() => _error = '共享身份验证失败，请确认手机并重新扫码');
+        _autoAttempted = true;
+        await _p2p.disconnect();
       }
-    }finally{if(mounted)setState(()=>_authenticating=false);}
+    } finally {
+      if (mounted) setState(() => _authenticating = false);
+    }
   }
 
   Future<void> _play(guest.SharedLibraryItem item) async {
@@ -327,61 +663,124 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
   }
 
   String _sizeLabel(int bytes) {
-    if(bytes>=1024*1024*1024)return '${(bytes/(1024*1024*1024)).toStringAsFixed(2)} GB';
-    return '${(bytes/(1024*1024)).toStringAsFixed(1)} MB';
+    if (bytes >= 1024 * 1024 * 1024)
+      return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
   }
 
-  Future<void> _receive(guest.SharedLibraryItem item) async{
-    final client=_client;
-    if(client==null||_transfer!=null||_playing||_leaving||!_state.guestConnected)return;
-    final control=SharedTransferControl();
-    setState((){_transfer=control;_transferId=item.id;_received=0;_transferSize=item.size;_transferStatus='准备接收';_error=null;});
-    try{
+  Future<void> _receive(guest.SharedLibraryItem item) async {
+    final client = _client;
+    if (client == null ||
+        _transfer != null ||
+        _playing ||
+        _leaving ||
+        !_state.connected)
+      return;
+    final control = SharedTransferControl();
+    setState(() {
+      _transfer = control;
+      _transferId = item.id;
+      _received = 0;
+      _transferSize = item.size;
+      _transferStatus = '准备接收';
+      _error = null;
+    });
+    try {
       await _downloads.init();
-      final directory=await _downloads.sharedImportDirectory();
-      if(!mounted||_leaving||control.cancelled||!identical(_client,client)||!_state.guestConnected)throw const SharedTransferPaused();
-      if(!_state.notificationPermissionGranted){
-        try{_stateChanged(await _p2p.requestNotificationPermission());}catch(_){}
+      final directory = await _downloads.sharedImportDirectory();
+      if (!mounted ||
+          _leaving ||
+          control.cancelled ||
+          !identical(_client, client) ||
+          !_state.connected)
+        throw const SharedTransferPaused();
+      if (!_state.notificationPermissionGranted) {
+        try {
+          _stateChanged(await _p2p.requestNotificationPermission());
+        } catch (_) {}
       }
-      if(!mounted||_leaving||control.cancelled||!identical(_client,client))throw const SharedTransferPaused();
+      if (!mounted ||
+          _leaving ||
+          control.cancelled ||
+          !identical(_client, client))
+        throw const SharedTransferPaused();
       await const OfflineSharedTransfer().receive(
-        client:client,item:item,directory:directory,availableBytes:()=>_p2p.availableBytes(directory.path),
-        control:control,
-        beginForeground:()async{
-          if(!mounted||_leaving||!_state.guestConnected||control.cancelled)throw const SharedTransferPaused();
+        client: client,
+        item: item,
+        directory: directory,
+        availableBytes: () => _p2p.availableBytes(directory.path),
+        control: control,
+        beginForeground: () async {
+          if (!mounted || _leaving || !_state.connected || control.cancelled)
+            throw const SharedTransferPaused();
           _stateChanged(await _p2p.beginReceive());
         },
-        endForeground:()async{_stateChanged(await _p2p.endReceive());},
-        onWaiting:(reason){
-          if(!mounted||_leaving||!identical(_transfer,control)||_transferStatus==reason)return;
-          setState(()=>_transferStatus=reason);
+        endForeground: () async {
+          _stateChanged(await _p2p.endReceive());
         },
-        onProgress:(received,total){
-          if(!mounted||_leaving||!identical(_transfer,control))return;
-          setState((){_received=received;_transferSize=total;_transferStatus='接收中';});
+        onWaiting: (reason) {
+          if (!mounted ||
+              _leaving ||
+              !identical(_transfer, control) ||
+              _transferStatus == reason)
+            return;
+          setState(() => _transferStatus = reason);
         },
-        adopt:(path,stableId)=>_downloads.importVerifiedSharedFile(path:path,stableId:stableId,title:item.title,episode:item.episode,season:item.season),
+        onProgress: (received, total) {
+          if (!mounted || _leaving || !identical(_transfer, control)) return;
+          setState(() {
+            _received = received;
+            _transferSize = total;
+            _transferStatus = '接收中';
+          });
+        },
+        adopt: (path, stableId) => _downloads.importVerifiedSharedFile(
+          path: path,
+          stableId: stableId,
+          title: item.title,
+          episode: item.episode,
+          season: item.season,
+        ),
       );
-      if(mounted&&!_leaving)setState((){_receivedItems.add(item.id);_transferStatus='已接收，可在缓存中离线观看';});
-    }on SharedTransferPaused{
-      if(mounted&&!_leaving)setState(()=>_transferStatus='已暂停，重连同一共享可继续');
-    }on guest.SharedLibraryException catch(error){
-      if(mounted&&!_leaving)setState(()=>_transferStatus=error.message);
-    }catch(_){
-      if(mounted&&!_leaving)setState(()=>_transferStatus='接收中断，已校验的部分保留');
-    }finally{
-      if(mounted&&identical(_transfer,control))setState(()=>_transfer=null);
+      if (mounted && !_leaving)
+        setState(() {
+          _receivedItems.add(item.id);
+          _transferStatus = '已接收，可在缓存中离线观看';
+        });
+    } on SharedTransferPaused {
+      if (mounted && !_leaving)
+        setState(() => _transferStatus = '已暂停，重连同一共享可继续');
+    } on guest.SharedLibraryException catch (error) {
+      if (mounted && !_leaving) setState(() => _transferStatus = error.message);
+    } catch (_) {
+      if (mounted && !_leaving)
+        setState(() => _transferStatus = '接收中断，已校验的部分保留');
+    } finally {
+      if (mounted && identical(_transfer, control))
+        setState(() => _transfer = null);
     }
   }
 
   Future<void> _closeTransport() async {
     _transfer?.pause();
+    _roleTimer?.cancel();
+    _roleTimer = null;
+    final controlServer = _controlServer, controlClient = _controlClient;
+    _controlServer = null;
+    _controlClient = null;
+    _roleStatus = null;
+    _mediaAttempted = false;
+    _roleBusy = false;
+    controlClient?.close();
     final server = _server, client = _client;
     _server = null;
     _client = null;
     _items = const [];
     try {
       await server?.stop();
+    } catch (_) {}
+    try {
+      await controlServer?.stop();
     } catch (_) {}
     try {
       await client?.close();
@@ -391,8 +790,10 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
   Future<void> _stop() async {
     if (_busy) return;
     ++_generation;
-    _invite=null;
-    _autoAttempted=false;
+    _stopping = true;
+    _invite = null;
+    _controlRoute = null;
+    _autoAttempted = false;
     _transfer?.pause();
     _receivedItems.clear();
     setState(() => _busy = true);
@@ -405,6 +806,7 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
       if (mounted)
         setState(() {
           _mode = _Mode.choose;
+          _stopping = false;
           _busy = false;
           _error = null;
         });
@@ -428,25 +830,52 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
   }
 
   Future<void> _clearIncomplete() async {
-    if(_busy||_transfer!=null||_leaving)return;
-    const transfer=OfflineSharedTransfer();
-    setState(()=>_busy=true);
-    try{
-      final dir=await _downloads.sharedImportDirectory();
-      final summary=await transfer.incompleteSummary(dir);
-      if(!mounted||_leaving)return;
-      if(summary.count==0){ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('没有未完成接收')));return;}
-      final confirmed=await showDialog<bool>(context:context,builder:(ctx)=>AlertDialog(
-        title:const Text('清理未完成接收？'),
-        content:Text('${summary.count} 个未完成文件，共 ${_sizeLabel(summary.bytes)}。仅删除尚未接收完的临时文件，不影响已缓存影片。'),
-        actions:[TextButton(onPressed:()=>Navigator.pop(ctx,false),child:const Text('取消')),TextButton(onPressed:()=>Navigator.pop(ctx,true),child:const Text('清理'))],
-      ));
-      if(confirmed!=true||!mounted||_leaving)return;
-      final count=await transfer.clearIncomplete(dir);
-      if(mounted)ScaffoldMessenger.of(context).showSnackBar(SnackBar(content:Text('已清理 $count 个未完成文件')));
-    }catch(_){
-      if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('清理暂不可用，请暂停接收或重试')));
-    }finally{if(mounted&&_mode==_Mode.choose)setState(()=>_busy=false);}
+    if (_busy || _transfer != null || _leaving) return;
+    const transfer = OfflineSharedTransfer();
+    setState(() => _busy = true);
+    try {
+      final dir = await _downloads.sharedImportDirectory();
+      final summary = await transfer.incompleteSummary(dir);
+      if (!mounted || _leaving) return;
+      if (summary.count == 0) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('没有未完成接收')));
+        return;
+      }
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('清理未完成接收？'),
+          content: Text(
+            '${summary.count} 个未完成文件，共 ${_sizeLabel(summary.bytes)}。仅删除尚未接收完的临时文件，不影响已缓存影片。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('取消'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('清理'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted || _leaving) return;
+      final count = await transfer.clearIncomplete(dir);
+      if (mounted)
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('已清理 $count 个未完成文件')));
+    } catch (_) {
+      if (mounted)
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('清理暂不可用，请暂停接收或重试')));
+    } finally {
+      if (mounted && _mode == _Mode.choose) setState(() => _busy = false);
+    }
   }
 
   Widget _modeButtons() => Column(
@@ -463,52 +892,112 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
         icon: const Icon(Icons.qr_code_scanner),
         label: const Text('扫描对方共享二维码'),
       ),
-      TextButton(onPressed:_busy?null:()=>_begin(_Mode.guest),child:const Text('手动连接附近设备')),
-      TextButton(onPressed:_busy?null:_clearIncomplete,child:const Text('清理未完成接收')),
+      TextButton(
+        onPressed: _busy ? null : () => _begin(_Mode.guest),
+        child: const Text('手动连接附近设备'),
+      ),
+      TextButton(
+        onPressed: _busy ? null : _clearIncomplete,
+        child: const Text('清理未完成接收'),
+      ),
       const SizedBox(height: 14),
       const Text('两台手机直接配对，无需路由器或移动网络。影片存放在共享手机，观看手机只读取播放数据。'),
     ],
   );
 
   Widget _hostBody() {
-    final server = _server;
-    if (server == null)
+    final control = _controlServer;
+    if (control == null)
       return Column(
         children: [
-          Text(_error == null ? '正在准备共享' : '共享尚未启动'),
-          const SizedBox(height: 12),
+          Text(_error == null ? '正在准备安全配对' : '配对尚未启动'),
           if (!_busy && !_starting)
             OutlinedButton(
               onPressed: () =>
-                  _state.groupFormed ? _startServer() : _begin(_Mode.host),
+                  _state.hostReady ? _startControl() : _begin(_Mode.host),
               child: const Text('重试'),
             ),
         ],
       );
+    if (control.paired) return _roleBody();
     return Column(
       children: [
-        const Text('共享已开启'),
-        Text('$_shareCount 个已下载影片 · 已连接 ${_state.clientCount} 台设备'),
-        const SizedBox(height: 20),
-        // No clipboard, network API or logging of the secret pairing code.
+        const Text('请另一台手机扫描此二维码'),
+        const SizedBox(height: 16),
         QrImageView(
-          data: OfflineShareInvite.encode(server.pairing.toJson(), _state.groupOwnerDeviceAddress),
+          data: OfflineControlRoute.encode(
+            control.invite,
+            _state.groupOwnerDeviceAddress,
+          ),
           size: 230,
           backgroundColor: Colors.white,
         ),
-        const SizedBox(height: 10),
-        const Text('另一台手机打开巴卡 → 影视右上角扫码 → 扫描此码。首次直连可能需要系统确认。'),
         const SizedBox(height: 8),
+        const Text('扫码后双方确认连接和影片方向。无需互联网，也不要求本机已有下载。'),
+      ],
+    );
+  }
+
+  Widget _roleBody() {
+    if (_client != null) return _guestBody();
+    if (_server != null)
+      return Column(
+        children: [
+          const Text('正在提供影片'),
+          Text('$_shareCount 个已下载影片'),
+          Text(_state.foregroundActive ? '后台共享服务已开启' : '请保持共享页面开启'),
+        ],
+      );
+    final status = _roleStatus;
+    if (status == null) return const Text('正在验证对方设备');
+    final local = status[_mode == _Mode.host ? 'local' : 'remote'];
+    final remote = status[_mode == _Mode.host ? 'remote' : 'local'];
+    final confirmed =
+        status[_mode == _Mode.host ? 'localConfirmed' : 'remoteConfirmed'] ==
+        true;
+    final phase = status['state'];
+    if (phase == 'ready')
+      return Text(_error != null ? '影片服务尚未准备好' : '双方已确认，正在准备影片');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Text('请核对两台手机显示的配对码'),
         Text(
-          _state.foregroundActive
-              ? '后台共享服务已开启，息屏时保持运行。划掉应用或强行停止会断开共享。'
-              : '当前请保持共享页面开启。结束后点击下方停止共享。',
+          status['code']?.toString() ?? '',
+          style: Theme.of(context).textTheme.headlineMedium,
+          textAlign: TextAlign.center,
+        ),
+        const SizedBox(height: 12),
+        const Text('选择本机用途'),
+        for (final role in OfflineMediaRole.values)
+          ChoiceChip(
+            label: Text(
+              role == OfflineMediaRole.provide ? '提供 / 发送影片' : '观看 / 接收影片',
+            ),
+            selected: local == role.name,
+            onSelected: _roleBusy ? null : (_) => _roleAction(choice: role),
+          ),
+        Text(
+          '对方：${remote == "provide"
+              ? "提供影片"
+              : remote == "receive"
+              ? "观看 / 接收影片"
+              : "尚未选择"}',
+        ),
+        if (phase == 'conflict') const Text('双方用途相同，请其中一台修改'),
+        FilledButton(
+          onPressed: !_roleBusy && phase == 'confirming' && !confirmed
+              ? () => _roleAction(confirm: true)
+              : null,
+          child: Text(confirmed ? '本机已确认，等待对方' : '确认连接'),
         ),
       ],
     );
   }
 
   Widget _guestBody() {
+    if (_modern && _controlClient != null && _client == null)
+      return _roleBody();
     if (_client != null) {
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -516,13 +1005,31 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
           Text('已配对 · ${_items.length} 个影片'),
           const SizedBox(height: 12),
           const Text('点影片直接播放；点下载箭头可接收完整原文件。接收时也能观看，播放优先。'),
-          if(_transferId!=null&&_transferStatus!=null)...[
-            const SizedBox(height:12),
-            Text('$_transferStatus · ${_sizeLabel(_received)} / ${_sizeLabel(_transferSize)}'),
-            LinearProgressIndicator(value:_transferSize>0?(_received/_transferSize).clamp(0.0,1.0):0),
-            if(_transfer!=null)...[
-              Text(_state.foregroundActive?'后台接收服务已开启。划掉应用或强行停止会中断，已校验部分保留。':'后台服务未确认开启，请先保持页面打开'),
-              TextButton(onPressed:_transfer!.cancelled?null:()=>setState((){_transfer!.pause();_transferStatus='正在暂停';}),child:const Text('暂停接收')),
+          if (_transferId != null && _transferStatus != null) ...[
+            const SizedBox(height: 12),
+            Text(
+              '$_transferStatus · ${_sizeLabel(_received)} / ${_sizeLabel(_transferSize)}',
+            ),
+            LinearProgressIndicator(
+              value: _transferSize > 0
+                  ? (_received / _transferSize).clamp(0.0, 1.0)
+                  : 0,
+            ),
+            if (_transfer != null) ...[
+              Text(
+                _state.foregroundActive
+                    ? '后台接收服务已开启。划掉应用或强行停止会中断，已校验部分保留。'
+                    : '后台服务未确认开启，请先保持页面打开',
+              ),
+              TextButton(
+                onPressed: _transfer!.cancelled
+                    ? null
+                    : () => setState(() {
+                        _transfer!.pause();
+                        _transferStatus = '正在暂停';
+                      }),
+                child: const Text('暂停接收'),
+              ),
             ],
           ],
           if (_items.isEmpty) const Text('对方没有可共享的影片'),
@@ -532,16 +1039,34 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
               title: Text(item.title),
               subtitle: item.episode.isEmpty ? null : Text(item.episode),
               trailing: IconButton(
-                tooltip:_receivedItems.contains(item.id)?'已接收到缓存':'接收完整原文件',
-                icon:Icon(_receivedItems.contains(item.id)?Icons.download_done:Icons.download_outlined),
-                onPressed:_receivedItems.contains(item.id)||_transfer!=null||_playing?null:()=>_receive(item),
+                tooltip: _receivedItems.contains(item.id)
+                    ? '已接收到缓存'
+                    : '接收完整原文件',
+                icon: Icon(
+                  _receivedItems.contains(item.id)
+                      ? Icons.download_done
+                      : Icons.download_outlined,
+                ),
+                onPressed:
+                    _receivedItems.contains(item.id) ||
+                        _transfer != null ||
+                        _playing
+                    ? null
+                    : () => _receive(item),
               ),
               onTap: _playing ? null : () => _play(item),
             ),
         ],
       );
     }
-    if(_authenticating)return const Column(children:[CircularProgressIndicator(),SizedBox(height:12),Text('正在验证共享手机并读取片库')]);
+    if (_authenticating)
+      return const Column(
+        children: [
+          CircularProgressIndicator(),
+          SizedBox(height: 12),
+          Text('正在验证共享手机并读取片库'),
+        ],
+      );
     if (_state.groupFormed && !_state.isGroupOwner) {
       return FilledButton.icon(
         icon: const Icon(Icons.qr_code_scanner),
@@ -561,7 +1086,11 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text(_invite==null?'选择附近已开启共享的手机':'已扫码，正在自动寻找共享手机。如系统隐藏设备标识，可从附近列表手动选择。'),
+        Text(
+          _invite == null && _controlRoute == null
+              ? '选择附近已开启共享的手机'
+              : '已扫码，正在自动寻找共享手机。如系统隐藏设备标识，可从附近列表手动选择。',
+        ),
         const SizedBox(height: 8),
         for (final peer in _state.peers)
           ListTile(
@@ -575,7 +1104,11 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
             padding: EdgeInsets.symmetric(vertical: 12),
             child: Text('暂未发现设备'),
           ),
-        OutlinedButton.icon(icon:const Icon(Icons.qr_code_scanner),label:const Text('重新扫描共享码'),onPressed:_busy?null:_scanPair),
+        OutlinedButton.icon(
+          icon: const Icon(Icons.qr_code_scanner),
+          label: const Text('重新扫描共享码'),
+          onPressed: _busy ? null : _scanPair,
+        ),
         OutlinedButton.icon(
           icon: const Icon(Icons.refresh),
           label: const Text('重新搜索附近设备'),
@@ -594,7 +1127,8 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
         child: ListView(
           padding: const EdgeInsets.all(20),
           children: [
-            if (_busy || _starting || _authenticating) const LinearProgressIndicator(),
+            if (_busy || _starting || _authenticating)
+              const LinearProgressIndicator(),
             if (error != null)
               Padding(
                 padding: const EdgeInsets.symmetric(vertical: 12),
@@ -644,12 +1178,18 @@ class _ShareCodeScannerState extends State<_ShareCodeScanner> {
     final value = capture.barcodes.firstOrNull?.rawValue;
     if (value == null || value.length > 4096) return;
     try {
-      OfflineShareInvite.parse(value);
+      try {
+        OfflineControlRoute.parse(value);
+      } catch (_) {
+        OfflineShareInvite.parse(value);
+      }
     } catch (_) {
       return;
     }
     _done = true;
-    try{await _controller.stop();}catch(_){}
+    try {
+      await _controller.stop();
+    } catch (_) {}
     if (mounted) Navigator.of(context).pop(value);
   }
 

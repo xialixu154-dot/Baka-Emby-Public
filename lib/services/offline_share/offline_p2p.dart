@@ -305,6 +305,8 @@ class OfflineP2p {
       _command('connect', {'deviceAddress': deviceAddress});
   Future<OfflineP2pState> beginReceive() => _command('beginReceive');
   Future<OfflineP2pState> endReceive() => _command('endReceive');
+  Future<OfflineP2pState> beginProvide() => _command('beginProvide');
+  Future<OfflineP2pState> endProvide() => _command('endProvide');
   Future<int> availableBytes(String path) async {
     if (_disposed || !_platformSupported) return -1;
     try {
