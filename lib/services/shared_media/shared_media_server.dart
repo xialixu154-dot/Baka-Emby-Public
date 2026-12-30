@@ -179,9 +179,9 @@ Future<T> bindSharedMediaWithRetry<T>(
       final code = error.osError?.errorCode;
       final notReady = code == 99 || code == 49 || code == 10049;
       if (!notReady || attempt >= waits.length) {
-        throw SharedMediaStartException(notReady
-            ? SharedMediaStartStage.address
-            : SharedMediaStartStage.bind);
+        throw SharedMediaStartException(
+          notReady ? SharedMediaStartStage.address : SharedMediaStartStage.bind,
+        );
       }
       await (delay ?? Future<void>.delayed)(waits[attempt]);
     } on SharedMediaStartException {
@@ -203,10 +203,13 @@ class SharedLibraryItem {
     this.episode,
     this.season,
     this.expectedSize,
+    this.groupKey,
     required this.isStillAuthorized,
   });
   final String filePath, title, filename;
   final String? episode;
+  // Host-private grouping key, never transmitted. A session-random alias is emitted.
+  final String? groupKey;
   final int? season, expectedSize;
   final bool Function() isStillAuthorized;
 }
@@ -251,13 +254,22 @@ const _extensions = {
 
 bool _isMediaName(String path) {
   final name = paths.basename(path).toLowerCase();
-  return !RegExp(r'(?:^|[._-])(?:part|partial|tmp|temp|crdownload)(?:[._-]|$)')
-          .hasMatch(name) &&
+  return !RegExp(
+        r'(?:^|[._-])(?:part|partial|tmp|temp|crdownload)(?:[._-]|$)',
+      ).hasMatch(name) &&
       _extensions.contains(paths.extension(name));
 }
 
 class _Entry {
-  const _Entry(this.id, this.item, this.path, this.size, this.modified);
+  const _Entry(
+    this.id,
+    this.item,
+    this.path,
+    this.size,
+    this.modified, {
+    this.group,
+  });
+  final String? group;
   final String id;
   final SharedLibraryItem item;
   final String path;
@@ -265,6 +277,7 @@ class _Entry {
   final DateTime modified;
   Map<String, dynamic> metadata() => {
     'id': id,
+    if (group != null) 'group': group,
     'title': sharedMediaLabel(item.title),
     'episode': item.episode == null
         ? null
@@ -352,6 +365,8 @@ class SharedMediaServer {
       throw const SharedMediaStartException(SharedMediaStartStage.storage);
     }
     final entries = <String, _Entry>{};
+    final groups = <String, String>{};
+    final groupIds = <String>{};
     final seen = <String>{};
     for (final item in candidates) {
       if (entries.length >= maxItems) break;
@@ -362,7 +377,22 @@ class SharedMediaServer {
         while (entries.containsKey(id)) {
           id = _opaque(16);
         }
-        entries[id] = _Entry(id, item, path.$1, path.$2.size, path.$2.modified);
+        final key = item.groupKey;
+        final group = key == null || key.isEmpty
+            ? null
+            : groups.putIfAbsent(key, () {
+                var opaque = _opaque(16);
+                while (!groupIds.add(opaque)) opaque = _opaque(16);
+                return opaque;
+              });
+        entries[id] = _Entry(
+          id,
+          item,
+          path.$1,
+          path.$2.size,
+          path.$2.modified,
+          group: group,
+        );
       } catch (_) {
         // Invalid/stale records never become remotely visible.
       }
@@ -608,13 +638,18 @@ class SharedMediaServer {
     }
     final first = range?.$1 ?? 0, last = range?.$2 ?? entry.size - 1;
     final verify = request.headers['X-Baka-Verify-Sha256'];
-    if (verify != null && (verify.length != 1 || verify.single != '1' ||
-        head || range == null || last - first + 1 > verifiedChunkSize)) {
+    if (verify != null &&
+        (verify.length != 1 ||
+            verify.single != '1' ||
+            head ||
+            range == null ||
+            last - first + 1 > verifiedChunkSize)) {
       await _empty(response, HttpStatus.badRequest);
       return;
     }
     // Optional transfer only: wait out host playback. Normal Range is unchanged.
-    if (verify != null && (_bandwidth.policy.hold || _bandwidth.policy.bytesPerSecond != null)) {
+    if (verify != null &&
+        (_bandwidth.policy.hold || _bandwidth.policy.bytesPerSecond != null)) {
       response.headers.set('X-Baka-Transfer-Wait', 'playback');
       response.headers.set('Retry-After', '1');
       await _empty(response, HttpStatus.serviceUnavailable);
@@ -642,19 +677,25 @@ class SharedMediaServer {
         final length = last - first + 1;
         final bytes = Uint8List(length);
         var offset = 0;
-        while(offset < length && !_closed && entry.item.isStillAuthorized()) {
+        while (offset < length && !_closed && entry.item.isStillAuthorized()) {
           final count = await reader.readInto(bytes, offset, length);
-          if(count<=0)break;
-          offset+=count;
+          if (count <= 0) break;
+          offset += count;
         }
-        if(offset!=length || _closed || !await _available(entry) || await reader.length()!=entry.size){
-          await _empty(response,HttpStatus.notFound);
+        if (offset != length ||
+            _closed ||
+            !await _available(entry) ||
+            await reader.length() != entry.size) {
+          await _empty(response, HttpStatus.notFound);
           return;
         }
-        response.statusCode=HttpStatus.partialContent;
-        response.headers.set(HttpHeaders.contentRangeHeader,'bytes $first-$last/${entry.size}');
-        response.headers.set('X-Baka-Sha256',sha256.convert(bytes).toString());
-        response.contentLength=length;
+        response.statusCode = HttpStatus.partialContent;
+        response.headers.set(
+          HttpHeaders.contentRangeHeader,
+          'bytes $first-$last/${entry.size}',
+        );
+        response.headers.set('X-Baka-Sha256', sha256.convert(bytes).toString());
+        response.contentLength = length;
         response.add(bytes);
         await response.close();
         return;
@@ -694,8 +735,9 @@ class SharedMediaServer {
   static (int, int)? _parseRange(List<String> header, int size) {
     if (header.length != 1 || header.single.length > 100 || size <= 0)
       return null;
-    final match = RegExp(r'^bytes=(\d*)-(\d*)$')
-        .firstMatch(header.single.trim());
+    final match = RegExp(
+      r'^bytes=(\d*)-(\d*)$',
+    ).firstMatch(header.single.trim());
     if (match == null) return null;
     final a = match.group(1)!, b = match.group(2)!;
     if (a.isEmpty && b.isEmpty) return null;
@@ -729,8 +771,9 @@ class SharedMediaServer {
     _opened.clear();
     if (_requests.isNotEmpty) {
       try {
-        await Future.wait(_requests.toList())
-            .timeout(const Duration(seconds: 3));
+        await Future.wait(
+          _requests.toList(),
+        ).timeout(const Duration(seconds: 3));
       } catch (_) {}
     }
     _entries.clear();

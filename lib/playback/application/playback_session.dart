@@ -1,3 +1,4 @@
+import 'package:baka/storage/shared_history.dart';
 import 'dart:async';
 
 import 'package:flutter/widgets.dart';
@@ -474,15 +475,16 @@ class PlaybackSession extends ChangeNotifier {
           final start =
               resumeAt ??
               _emby?.start ??
-              (!content.isSharedSource &&
-                      controller.preferences.value.rememberLastPosition
-                  ? content.history.getResumePosition(
-                      videoKey: content.videoKey,
-                      request: content.request,
-                      episodeNumber: episodeNumber,
-                      bgmId: bgmId,
-                      sameSourceOnly: true,
-                    )
+              (controller.preferences.value.rememberLastPosition
+                  ? content.isSharedSource
+                        ? const SharedHistoryStore().resumeFor(content.request)
+                        : content.history.getResumePosition(
+                            videoKey: content.videoKey,
+                            request: content.request,
+                            episodeNumber: episodeNumber,
+                            bgmId: bgmId,
+                            sameSourceOnly: true,
+                          )
                   : Duration.zero);
           final resumeCandidate =
               resumeAt == null &&

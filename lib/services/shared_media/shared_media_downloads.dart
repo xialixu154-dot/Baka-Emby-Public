@@ -22,16 +22,25 @@ List<SharedLibraryItem> downloadShareCandidates(
     if (!safe()) continue;
     final number = task.episodeNumber;
     final subtitle = task.subtitle;
+    // WebDAV catalog emits explicit season/episode labels in this form;
+    // distinguish it from a guessed number parsed out of a filename.
+    final explicit = task.webDavScope != null && subtitle != null
+        ? RegExp(r'季\s*(\d+)\s*·\s*集\s*(\d+)\s*$').firstMatch(subtitle)
+        : null;
     result.add(
       SharedLibraryItem(
         filePath: path,
         title: task.title,
         filename: paths.basename(path),
-        episode: number != null && number >= 0
+        season: explicit == null ? null : int.tryParse(explicit.group(1)!),
+        episode: explicit != null
+            ? '第 ${explicit.group(2)} 集'
+            : number != null && number >= 0
             ? '第 $number 集'
             : subtitle == null || subtitle.isEmpty
             ? null
             : sharedMediaLabel(subtitle, fallback: '分集', limit: 100),
+        groupKey: task.groupKey,
         expectedSize: task.progress.value.bytes > 0
             ? task.progress.value.bytes
             : null,

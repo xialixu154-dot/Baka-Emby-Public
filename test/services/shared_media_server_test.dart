@@ -149,6 +149,37 @@ void main() {
   Matcher startFailure(SharedMediaStartStage stage) =>
       isA<SharedMediaStartException>().having((e) => e.stage, 'stage', stage);
 
+  test('shared library only groups explicit download groups without exposing host keys', () async {
+    final files = <File>[];
+    for (var i = 0; i < 4; i++) {
+      files.add(await File(p.join(root.path, 'group-$i.mkv')).writeAsBytes([i, 2, 3]));
+    }
+    SharedLibraryItem row(int n, String? group) => SharedLibraryItem(
+      filePath: files[n].path, title: 'same-name', filename: p.basename(files[n].path),
+      season: n == 0 ? 1 : 2, episode: '第 ${n + 1} 集', groupKey: group,
+      isStillAuthorized: () => true);
+    final server = await start(root, [
+      row(0, 'source-secret-a'), row(1, 'source-secret-a'),
+      row(2, 'source-secret-b'), row(3, null)]);
+    addTearDown(server.stop);
+    final rawClient = pinned(server.pairing);
+    addTearDown(() => rawClient.close(force: true));
+    final rows = await library(rawClient, server.pairing);
+    expect(rows[0]['group'], rows[1]['group']);
+    expect(rows[0]['group'], isNotNull);
+    expect(rows[2]['group'], isNot(rows[0]['group']));
+    expect(rows[3]['group'], isNull);
+    expect(rows[0]['season'], 1);
+    expect(rows[1]['season'], 2);
+    final c = guest.SharedLibraryClient(guest.SharedLibraryPairing.fromJson(
+      server.pairing.toJson(), allowLoopbackForTesting: true));
+    addTearDown(c.close);
+    final remote = await c.list();
+    expect(remote[0].group, remote[1].group);
+    expect(remote[2].group, isNot(remote[0].group));
+    expect(remote[3].group, isNull);
+  });
+
   test('retry only address-not-ready, cancel and bound retries', () async {
     final delays = <Duration>[];
     var calls = 0;

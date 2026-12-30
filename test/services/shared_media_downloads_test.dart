@@ -21,6 +21,22 @@ DownloadTask task(
 );
 
 void main() {
+  test('WebDAV episode labels preserve season and do not guess non-WebDAV labels', () {
+    DownloadTask media(String id, {String? scope}) => DownloadTask(
+      id: id, url: 'https://fixture.test/movie.mkv', filename: 'movie.mkv',
+      title: 'same-name', subtitle: 'WebDAV · 季 2 · 集 4',
+      filePath: '/private/downloads/$id.mkv', webDavScope: scope,
+      episodeNumber: 8, groupKey: 'explicit-group',
+      status: DownloadStatus.completed, progress: (bytes: 123, total: 123, fraction: 1));
+    final a = media('a', scope: 'fixture'), b = media('b');
+    addTearDown(() {a.dispose();b.dispose();});
+    final rows = downloadShareCandidates([a,b]);
+    expect(rows[0].season, 2);
+    expect(rows[0].episode, '第 4 集');
+    expect(rows[0].groupKey, 'explicit-group');
+    expect(rows[1].season, isNull);
+    expect(rows[1].episode, '第 8 集');
+  });
   test('only completed final paths are candidates; source URL and token never forwarded', () {
     final tasks = [
       task('one', filePath: '/private/downloads/one.mp4'),

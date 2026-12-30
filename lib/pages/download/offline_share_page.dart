@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:baka/app/navigation.dart';
+import 'package:baka/pages/download/shared_library_detail_page.dart';
+import 'package:baka/storage/shared_history.dart';
 import 'package:baka/instance.dart';
 import 'package:baka/services/device/android_device_profile.dart';
 import 'package:baka/services/device/android_profile_preferences.dart';
@@ -62,6 +64,188 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
   host.SharedMediaServer? _server;
   guest.SharedLibraryClient? _client;
   List<guest.SharedLibraryItem> _items = const [];
+  final _sharedSearch = TextEditingController();
+  final _sharedHistory = const SharedHistoryStore();
+  String _sharedQuery = '';
+  List<guest.SharedLibraryItem> _sharedGroup(guest.SharedLibraryItem item) => {
+    if (item.group == null) item.id: item,
+    if (item.group != null)
+      for (final other in _items)
+        if (other.group == item.group) other.id: other,
+  }.values.toList();
+  List<guest.SharedLibraryItem> _sharedVisible() {
+    final q = _sharedQuery.trim().toLowerCase(), seen = <String>{};
+    return _items
+        .where(
+          (i) =>
+              (i.title.toLowerCase().contains(q) ||
+                  i.episode.toLowerCase().contains(q) ||
+                  i.filename.toLowerCase().contains(q)) &&
+              seen.add(i.group == null ? 'item:${i.id}' : 'group:${i.group}'),
+        )
+        .toList();
+  }
+
+  guest.SharedLibraryItem? _historyItem(String identity) {
+    final client = _client;
+    if (client == null) return null;
+    return _items
+        .where((i) => guest.sharedHistoryIdentity(client, i) == identity)
+        .firstOrNull;
+  }
+
+  SharedWatchRecord? _watchFor(guest.SharedLibraryItem item) {
+    final client = _client;
+    return client == null
+        ? null
+        : _sharedHistory.find(guest.sharedHistoryIdentity(client, item));
+  }
+
+  Future<void> _recordSharedSearch(String query) async {
+    try {
+      await _sharedHistory.recordSearch(query);
+    } catch (_) {}
+  }
+
+  Future<void> _showSharedDetail(guest.SharedLibraryItem item) async {
+    if (_client == null || _playing || _leaving) return;
+    if (_sharedQuery.trim().isNotEmpty)
+      unawaited(_recordSharedSearch(_sharedQuery));
+    final current = _client;
+    final entries = _sharedGroup(item);
+    entries.sort((a, b) {
+      final season = (a.season ?? 0).compareTo(b.season ?? 0);
+      if (season != 0) return season;
+      final n = RegExp(r'第\s*(\d+)\s*集');
+      final x = int.tryParse(n.firstMatch(a.episode)?.group(1) ?? '');
+      final y = int.tryParse(n.firstMatch(b.episode)?.group(1) ?? '');
+      if (x != null && y != null && x != y) return x.compareTo(y);
+      return a.episode.compareTo(b.episode);
+    });
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => SharedLibraryDetailPage(
+          initial: item,
+          entries: entries,
+          watchFor: _watchFor,
+          canReceive: (entry) =>
+              identical(_client, current) &&
+              !_leaving &&
+              _transfer == null &&
+              !_receivedItems.contains(entry.id),
+          onPlay: (entry, startOver) async {
+            if (identical(_client, current) && !_leaving) {
+              await _play(entry, startOver: startOver);
+            } else if (mounted) {
+              ScaffoldMessenger.of(
+                context,
+              ).showSnackBar(const SnackBar(content: Text('共享已断开，请重新配对')));
+            }
+          },
+          onReceive: (entry) async {
+            if (identical(_client, current) && !_leaving) await _receive(entry);
+          },
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showSharedHistory({required bool watching}) async {
+    final selected = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => StatefulBuilder(
+        builder: (context, refresh) {
+          final watch = _sharedHistory.watches,
+              search = _sharedHistory.searches;
+          return SizedBox(
+            height: MediaQuery.sizeOf(context).height * .65,
+            child: Column(
+              children: [
+                ListTile(
+                  title: Text(watching ? '共享观看历史' : '共享搜索历史'),
+                  trailing: TextButton(
+                    onPressed: () async {
+                      if (watching) {
+                        await _sharedHistory.clearWatches();
+                      } else {
+                        await _sharedHistory.clearSearches();
+                      }
+                      if (context.mounted) refresh(() {});
+                    },
+                    child: const Text('清空'),
+                  ),
+                ),
+                Expanded(
+                  child: watching
+                      ? ListView.builder(
+                          itemCount: watch.length,
+                          itemBuilder: (ctx, i) {
+                            final row = watch[i],
+                                available = _historyItem(row.identity) != null;
+                            return ListTile(
+                              title: Text(row.title),
+                              subtitle: Text(
+                                [
+                                  if (row.episode.isNotEmpty) row.episode,
+                                  if (row.positionMs > 0)
+                                    '已看 ${row.positionMs ~/ 60000} 分钟',
+                                  if (!available) '旧连接 · 仅历史记录',
+                                ].join(' · '),
+                              ),
+                              onTap: available
+                                  ? () => Navigator.pop(context, row.identity)
+                                  : null,
+                              trailing: IconButton(
+                                icon: const Icon(Icons.close),
+                                tooltip: '删除历史',
+                                onPressed: () async {
+                                  await _sharedHistory.removeWatch(
+                                    row.identity,
+                                  );
+                                  if (context.mounted) refresh(() {});
+                                },
+                              ),
+                            );
+                          },
+                        )
+                      : ListView.builder(
+                          itemCount: search.length,
+                          itemBuilder: (ctx, i) {
+                            final term = search[i];
+                            return ListTile(
+                              title: Text(term),
+                              onTap: () => Navigator.pop(context, term),
+                              trailing: IconButton(
+                                icon: const Icon(Icons.close),
+                                tooltip: '删除历史',
+                                onPressed: () async {
+                                  await _sharedHistory.removeSearch(term);
+                                  if (context.mounted) refresh(() {});
+                                },
+                              ),
+                            );
+                          },
+                        ),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+    if (!mounted || selected == null) return;
+    if (watching) {
+      final item = _historyItem(selected);
+      if (item != null) await _showSharedDetail(item);
+    } else {
+      _sharedSearch.text = selected;
+      setState(() => _sharedQuery = selected);
+      await _recordSharedSearch(selected);
+    }
+  }
+
   String? _error;
   bool _busy = false, _starting = false, _playing = false, _leaving = false;
   int _generation = 0;
@@ -656,7 +840,10 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
     }
   }
 
-  Future<void> _play(guest.SharedLibraryItem item) async {
+  Future<void> _play(
+    guest.SharedLibraryItem item, {
+    bool startOver = false,
+  }) async {
     final client = _client;
     if (client == null || _playing || _leaving) return;
     setState(() => _playing = true);
@@ -666,7 +853,11 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
       if (mounted && !_leaving) {
         await NavigationService.toPlayback(
           context,
-          lease.request,
+          startOver
+              ? lease.request.copyWith(
+                  metadataUpdates: const {'sharedStartOver': true},
+                )
+              : lease.request,
           autoMatch: false,
         );
       }
@@ -793,6 +984,8 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
     _server = null;
     _client = null;
     _items = const [];
+    _sharedQuery = '';
+    if (!_leaving) _sharedSearch.clear();
     try {
       await server?.stop();
     } catch (_) {}
@@ -833,6 +1026,7 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
   @override
   void dispose() {
     _leaving = true;
+    _sharedSearch.dispose();
     ++_generation;
     unawaited(_sub?.cancel() ?? Future.value());
     unawaited(() async {
@@ -1024,12 +1218,40 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
     if (_modern && _controlClient != null && _client == null)
       return _roleBody();
     if (_client != null) {
+      final visible = _sharedVisible();
+      final groupCounts = <String, int>{};
+      for (final entry in _items) {
+        if (entry.group != null)
+          groupCounts.update(entry.group!, (n) => n + 1, ifAbsent: () => 1);
+      }
+      int groupCount(guest.SharedLibraryItem item) =>
+          groupCounts[item.group] ?? 1;
       return Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Text('已配对 · ${_items.length} 个影片'),
           const SizedBox(height: 12),
-          const Text('点影片直接播放；点下载箭头可接收完整原文件。接收时也能观看，播放优先。'),
+          TextField(
+            controller: _sharedSearch,
+            decoration: InputDecoration(
+              hintText: '搜索共享影片',
+              isDense: true,
+              prefixIcon: IconButton(
+                icon: const Icon(Icons.history),
+                tooltip: '共享搜索历史',
+                onPressed: () => _showSharedHistory(watching: false),
+              ),
+              suffixIcon: IconButton(
+                icon: const Icon(Icons.watch_later_outlined),
+                tooltip: '共享观看历史',
+                onPressed: () => _showSharedHistory(watching: true),
+              ),
+            ),
+            textInputAction: TextInputAction.search,
+            onChanged: (v) => setState(() => _sharedQuery = v),
+            onSubmitted: (v) => _recordSharedSearch(v),
+          ),
+          const Text('点影片进入详情，选择播放或传到本机。接收时也能观看，播放优先。'),
           if (_transferId != null && _transferStatus != null) ...[
             const SizedBox(height: 12),
             Text(
@@ -1063,28 +1285,37 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
             ],
           ],
           if (_items.isEmpty) const Text('对方没有可共享的影片'),
-          for (final item in _items)
+          if (_items.isNotEmpty && visible.isEmpty) const Text('没有匹配影片'),
+          for (final item in visible)
             ListTile(
               leading: const Icon(Icons.movie_outlined),
               title: Text(item.title),
-              subtitle: item.episode.isEmpty ? null : Text(item.episode),
+              subtitle: groupCount(item) > 1
+                  ? Text('${groupCount(item)} 集')
+                  : item.episode.isEmpty
+                  ? null
+                  : Text(item.episode),
               trailing: IconButton(
-                tooltip: _receivedItems.contains(item.id)
+                tooltip:
+                    groupCount(item) == 1 && _receivedItems.contains(item.id)
                     ? '已接收到缓存'
                     : '接收完整原文件',
                 icon: Icon(
-                  _receivedItems.contains(item.id)
+                  groupCount(item) == 1 && _receivedItems.contains(item.id)
                       ? Icons.download_done
                       : Icons.download_outlined,
                 ),
                 onPressed:
-                    _receivedItems.contains(item.id) ||
+                    (groupCount(item) == 1 &&
+                            _receivedItems.contains(item.id)) ||
                         _transfer != null ||
                         _playing
                     ? null
-                    : () => _receive(item),
+                    : () => groupCount(item) > 1
+                          ? _showSharedDetail(item)
+                          : _receive(item),
               ),
-              onTap: _playing ? null : () => _play(item),
+              onTap: _playing ? null : () => _showSharedDetail(item),
             ),
         ],
       );

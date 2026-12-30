@@ -18,10 +18,12 @@ class SharedLibraryException implements Exception {
 
 /// Explicit authenticated transfer-only retry response.
 class SharedTransferDeferred implements Exception {
- const SharedTransferDeferred(this.playback);
- final bool playback;
- @override String toString()=>'共享暂缓接收';
+  const SharedTransferDeferred(this.playback);
+  final bool playback;
+  @override
+  String toString() => '共享暂缓接收';
 }
+
 final _safeToken = RegExp(r'^[A-Za-z0-9_-]{32,128}$');
 final _safeId = RegExp(r'^[A-Za-z0-9_-]{16,128}$');
 final _certFingerprint = RegExp(r'^[a-f0-9]{64}$');
@@ -83,6 +85,7 @@ class SharedLibraryItem {
     required this.size,
     required this.filename,
     this.season,
+    this.group,
   });
   factory SharedLibraryItem._fromJson(Map<dynamic, dynamic> row) {
     final id = row['id'];
@@ -91,12 +94,14 @@ class SharedLibraryItem {
     final size = row['size'];
     final filename = row['filename'];
     final season = row['season'];
+    final group = row['group'];
     bool text(Object? s, int max) =>
         s is String &&
         s.length <= max &&
         !s.contains(RegExp(r'[\x00-\x1f\x7f]'));
     if (id is! String ||
         !_safeId.hasMatch(id) ||
+        (group != null && (group is! String || !_safeId.hasMatch(group))) ||
         !text(title, 512) ||
         (title as String).trim().isEmpty ||
         !text(episode, 256) ||
@@ -118,12 +123,21 @@ class SharedLibraryItem {
       size: size,
       filename: filename,
       season: season as int?,
+      group: group as String?,
     );
   }
   final String id, title, episode, filename;
   final int size;
   final int? season;
+  final String? group;
 }
+
+String sharedHistoryIdentity(
+  SharedLibraryClient client,
+  SharedLibraryItem item,
+) => sha256
+    .convert(utf8.encode(client.pairing.fingerprint + ':' + item.id))
+    .toString();
 
 class SharedLibraryClient {
   SharedLibraryClient(this.pairing) {
@@ -185,7 +199,7 @@ class SharedLibraryClient {
       );
       request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
       if (range != null) request.headers.set(HttpHeaders.rangeHeader, range);
-      if (verifyChunk) request.headers.set('X-Baka-Verify-Sha256','1');
+      if (verifyChunk) request.headers.set('X-Baka-Verify-Sha256', '1');
       final response = await request.close().timeout(
         const Duration(seconds: 15),
       );
@@ -264,41 +278,63 @@ class SharedLibraryClient {
   }
 
   static const verifiedChunkSize = 4 * 1024 * 1024;
-  Future<Uint8List> readVerifiedChunk(SharedLibraryItem item,int offset,int length) async {
-    if (_closed || !identical(_items[item.id],item) || offset<0 || length<=0 ||
-        length>verifiedChunkSize || offset>=item.size || length>item.size-offset)
+  Future<Uint8List> readVerifiedChunk(
+    SharedLibraryItem item,
+    int offset,
+    int length,
+  ) async {
+    if (_closed ||
+        !identical(_items[item.id], item) ||
+        offset < 0 ||
+        length <= 0 ||
+        length > verifiedChunkSize ||
+        offset >= item.size ||
+        length > item.size - offset)
       throw const SharedLibraryException('传输文件或区间无效');
-    final end=offset+length-1;
-    final response=await _request('GET',['v1','media',item.id],
-      range:'bytes=$offset-$end',verifyChunk:true);
-    if(response.statusCode==HttpStatus.serviceUnavailable){
-      final reason=response.headers.value('X-Baka-Transfer-Wait');
-      if(reason=='playback'||reason=='busy'){
+    final end = offset + length - 1;
+    final response = await _request(
+      'GET',
+      ['v1', 'media', item.id],
+      range: 'bytes=$offset-$end',
+      verifyChunk: true,
+    );
+    if (response.statusCode == HttpStatus.serviceUnavailable) {
+      final reason = response.headers.value('X-Baka-Transfer-Wait');
+      if (reason == 'playback' || reason == 'busy') {
         await response.listen(null).cancel();
-        throw SharedTransferDeferred(reason=='playback');
+        throw SharedTransferDeferred(reason == 'playback');
       }
     }
-    final digest=response.headers.value('X-Baka-Sha256');
-    final encoding=response.headers.value(HttpHeaders.contentEncodingHeader);
-    if(response.statusCode!=206 || response.contentLength!=length ||
-       response.headers.value(HttpHeaders.contentRangeHeader)!='bytes $offset-$end/${item.size}' ||
-       (encoding!=null&&encoding.toLowerCase()!='identity') ||
-       digest==null||!_certFingerprint.hasMatch(digest)){
+    final digest = response.headers.value('X-Baka-Sha256');
+    final encoding = response.headers.value(HttpHeaders.contentEncodingHeader);
+    if (response.statusCode != 206 ||
+        response.contentLength != length ||
+        response.headers.value(HttpHeaders.contentRangeHeader) !=
+            'bytes $offset-$end/${item.size}' ||
+        (encoding != null && encoding.toLowerCase() != 'identity') ||
+        digest == null ||
+        !_certFingerprint.hasMatch(digest)) {
       await response.listen(null).cancel();
       throw const SharedLibraryException('共享文件已变更或对方版本不支持校验传输');
     }
-    final bytes=BytesBuilder(copy:false);
-    try{
-      await for(final chunk in response.timeout(const Duration(seconds:15))){
-        if(bytes.length+chunk.length>length)throw const SharedLibraryException('接收文件长度异常');
+    final bytes = BytesBuilder(copy: false);
+    try {
+      await for (final chunk in response.timeout(const Duration(seconds: 15))) {
+        if (bytes.length + chunk.length > length)
+          throw const SharedLibraryException('接收文件长度异常');
         bytes.add(chunk);
       }
-      final result=bytes.takeBytes();
-      if(_closed||result.length!=length||!_equal(sha256.convert(result).toString(),digest))
+      final result = bytes.takeBytes();
+      if (_closed ||
+          result.length != length ||
+          !_equal(sha256.convert(result).toString(), digest))
         throw const SharedLibraryException('接收文件校验失败，请重试');
       return result;
-    } on SharedLibraryException { rethrow; }
-    catch (_) { throw const SharedLibraryException('接收中断，可稍后继续'); }
+    } on SharedLibraryException {
+      rethrow;
+    } catch (_) {
+      throw const SharedLibraryException('接收中断，可稍后继续');
+    }
   }
 
   Future<SharedLibraryPlayback> open(SharedLibraryItem item) async {
@@ -393,9 +429,7 @@ class SharedLibraryPlayback {
       'episodeTitle': item.episode,
       'sourceDisplayName': '离线共享',
       // Hashed session/item identity, never a credential or raw remote URI.
-      'sharedIdentity': sha256
-          .convert(utf8.encode(_client.pairing.fingerprint + ':' + item.id))
-          .toString(),
+      'sharedIdentity': sharedHistoryIdentity(_client, item),
       'id': 0,
     },
   );

@@ -4,6 +4,7 @@ import 'package:baka/playback/data/history_repository.dart';
 import 'package:baka/playback/domain/playback_request.dart';
 import 'package:baka/playback/domain/playback_state.dart';
 import 'package:baka/storage/webdav_history.dart';
+import 'package:baka/storage/shared_history.dart';
 
 /// Belongs to the opened media, independently of a pending episode selection.
 class PlaybackProgress {
@@ -42,8 +43,7 @@ class PlaybackProgress {
   }) => _writes.synchronized(() async {
     // The reader's temporary loopback URL is a capability, not a durable
     // playback source. Never store it in history, including cloud history.
-    if (request.source == '_shared' || timeline.duration <= Duration.zero)
-      return;
+    if (timeline.duration <= Duration.zero) return;
     final position = timeline.position;
     if (position < Duration.zero ||
         (!seeked && (position == Duration.zero || position < _pendingStart))) {
@@ -58,6 +58,18 @@ class PlaybackProgress {
     if (_lastSave == snapshot) return;
     // Either repository write can commit before the other fails.
     _lastSave = null;
+    if (request.source == '_shared') {
+      // Use only the local, session-scoped hashed identity. The loopback
+      // capability URL is never written or passed to ordinary history.
+      await const SharedHistoryStore().record(
+        request,
+        position,
+        timeline.duration,
+        rememberPosition: rememberPosition,
+      );
+      _lastSave = snapshot;
+      return;
+    }
     await Future.wait([
       if (rememberPosition && videoKey.isNotEmpty)
         history.saveProgress(
