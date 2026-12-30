@@ -1,0 +1,98 @@
+import 'package:baka/pages/media_library/webdav_detail_page.dart';
+import 'package:baka/storage/webdav_catalog.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  testWidgets('verified lazy synopsis is displayed without opening media', (
+    tester,
+  ) async {
+    final title = WebDavTitle('movie', '测试电影', false);
+    const e = WebDavEpisode('原片', 'https://fixture.test/movie.mkv', null, null);
+    var plays = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WebDavDetailPage(
+          title: title,
+          episodes: const [e],
+          synopsisFuture: Future.value('已验证简介'),
+          onPlay: (_) => plays++,
+          onDownload: (_) async {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('已验证简介'), findsOneWidget);
+    expect(plays, 0);
+  });
+  testWidgets(
+    'series uses explicit season selection, exact resume, and download of selected episode',
+    (tester) async {
+      final t = WebDavTitle('series', '测试剧集', true, year: '2026');
+      const one = WebDavEpisode('第一季', 'https://fixture.test/a.mkv', 1, 1);
+      const two = WebDavEpisode('第二季', 'https://fixture.test/b.mkv', 2, 1);
+      final played = <WebDavEpisode>[];
+      final downloads = <WebDavEpisode>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          home: WebDavDetailPage(
+            title: t,
+            episodes: const [one, two],
+            resume: one,
+            synopsis: '测试简介',
+            onPlay: played.add,
+            onDownload: (items) async => downloads.addAll(items),
+          ),
+        ),
+      );
+      expect(find.text('测试简介'), findsOneWidget);
+      expect(find.text('第二季'), findsNothing);
+      expect(played, isEmpty);
+      expect(downloads, isEmpty);
+      await tester.tap(find.text('选集'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(DropdownButton<int>));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('第 2 季').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('第 2 季 · 第 1 集'));
+      await tester.pumpAndSettle();
+      expect(played, isEmpty);
+      await tester.tap(find.text('下载'));
+      await tester.pumpAndSettle();
+      expect(downloads, [two]);
+      await tester.tap(find.text('播放'));
+      await tester.pumpAndSettle();
+      expect(played, [two]);
+      await tester.tap(find.text('继续观看'));
+      await tester.pumpAndSettle();
+      expect(played, [two, one]);
+    },
+  );
+  testWidgets('movie detail has no season picker and no fabricated synopsis', (
+    tester,
+  ) async {
+    final title = WebDavTitle('movie', '测试电影', false);
+    const episode = WebDavEpisode(
+      '原片',
+      'https://fixture.test/movie.mkv',
+      null,
+      null,
+    );
+    var plays = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WebDavDetailPage(
+          title: title,
+          episodes: const [episode],
+          onPlay: (_) => plays++,
+          onDownload: (_) async {},
+        ),
+      ),
+    );
+    expect(plays, 0);
+    expect(find.text('下载'), findsOneWidget);
+    expect(find.text('选集'), findsNothing);
+    expect(find.text('简介'), findsNothing);
+  });
+}

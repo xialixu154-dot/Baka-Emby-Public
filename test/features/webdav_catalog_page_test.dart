@@ -219,6 +219,11 @@ void main() {
         expect(find.byKey(const ValueKey('fixture-movie')), findsOneWidget);
         expect(tester.takeException(), isNull);
         await tester.tap(find.byKey(const ValueKey('fixture-movie')));
+        await tester.pumpAndSettle();
+        expect(played, isEmpty);
+        expect(find.text('下载'), findsOneWidget);
+        expect(find.text('选集'), findsNothing);
+        await tester.tap(find.text('播放'));
         await tester.pump();
         expect(played, hasLength(1));
         expect(played.single.metadata['historyWorkId'], 'imdb:movie:tt0816692');
@@ -227,6 +232,8 @@ void main() {
           'https://fixture.test/dav/movie.mp4',
         );
         expect(find.byType(BottomSheet), findsNothing);
+        navKey.currentState!.pop();
+        await tester.pumpAndSettle();
         expect(find.text('继续'), findsOneWidget);
         provider.scanGate = Completer<StorageDirectory>();
         await tester.tap(find.text('继续'));

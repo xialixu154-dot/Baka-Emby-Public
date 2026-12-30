@@ -15,9 +15,17 @@ class PosterMatch {
     this.year,
     this.imdb,
     this.tmdb,
+    this.synopsis,
   });
   final String url, source, id;
-  final String? title, year, imdb, tmdb;
+  final String? title, year, imdb, tmdb, synopsis;
+  static String? cleanSynopsis(Object? value) {
+    if (value is! String) return null;
+    final text = value.trim();
+    if (text.isEmpty) return null;
+    return text.length <= 4000 ? text : text.substring(0, 4000);
+  }
+
   Map<String, dynamic> toJson() => {
     'url': url,
     'source': source,
@@ -26,6 +34,7 @@ class PosterMatch {
     'year': year,
     'imdb': imdb,
     'tmdb': tmdb,
+    if (synopsis != null) 'synopsis': synopsis,
   };
   factory PosterMatch.fromJson(Map v) => PosterMatch(
     v['url'] as String,
@@ -35,6 +44,7 @@ class PosterMatch {
     year: v['year'] as String?,
     imdb: v['imdb'] as String?,
     tmdb: v['tmdb'] as String?,
+    synopsis: cleanSynopsis(v['synopsis']),
   );
   String? get verifiedImdb {
     final value = imdb ?? (source == 'Cinemeta' ? id : null);
@@ -164,10 +174,9 @@ class WebDavPosterLookup {
         ).hasMatch(cleaned);
   }
 
-  static String? yearOf(dynamic value) =>
-      RegExp(r'(19\d{2}|20\d{2})')
-          .firstMatch(value?.toString() ?? '')
-          ?.group(1);
+  static String? yearOf(dynamic value) => RegExp(
+    r'(19\d{2}|20\d{2})',
+  ).firstMatch(value?.toString() ?? '')?.group(1);
 
   static PosterMatch? selectCinemeta(
     List<dynamic> rows, {
@@ -198,6 +207,7 @@ class WebDavPosterLookup {
         title: name,
         year: yearOf(item['releaseInfo'] ?? item['year']),
         imdb: id,
+        synopsis: PosterMatch.cleanSynopsis(item['description']),
       );
     }
     return matches.length == 1 ? matches.values.single : null;
@@ -241,6 +251,7 @@ class WebDavPosterLookup {
             orElse: () => title,
           ),
           year: yearOf(row['date']),
+          synopsis: PosterMatch.cleanSynopsis(row['summary']),
         );
     }
     return matches.length == 1 ? matches.values.single : null;
@@ -546,9 +557,30 @@ class WebDavPosterLookup {
         year: release,
         tmdb: id,
         imdb: validImdbId(imdb) ? imdb : null,
+        synopsis: PosterMatch.cleanSynopsis(row['overview']),
       );
     }
     return matches.length == 1 ? matches.values.single : null;
+  }
+
+  /// A single explicitly opened title may lazily request its verified ID's
+  /// description. No filename/title search, AI, sidecar read or poster fetch.
+  Future<String?> verifiedSynopsis({
+    required bool series,
+    required String title,
+    String? year,
+    String? imdb,
+    String? tmdb,
+  }) async {
+    if (tmdbToken?.isNotEmpty != true ||
+        (!validTmdbId(tmdb) && !validImdbId(imdb)))
+      return null;
+    try {
+      final result = await _tmdb(title, series, year, imdb, tmdb);
+      return result?.synopsis;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<PosterMatch?> _tmdb(
@@ -602,6 +634,7 @@ class WebDavPosterLookup {
         year: match.year,
         tmdb: match.tmdb,
         imdb: imdb,
+        synopsis: match.synopsis,
       );
     }
     final result = await get('/search/$mode', {
@@ -757,6 +790,8 @@ class WebDavPosterLookup {
       year: air ?? year,
       imdb: series.verifiedImdb,
       tmdb: series.verifiedTmdb,
+      synopsis:
+          PosterMatch.cleanSynopsis(season['overview']) ?? series.synopsis,
     );
   }
 
@@ -1089,8 +1124,9 @@ class WebDavPosterLookup {
         }.contains(uri.host) ||
         uri.hasQuery)
       return null;
-    final match = RegExp(r'^/poster/(small|medium|large)/(tt\d{7,12})/img$')
-        .firstMatch(uri.path);
+    final match = RegExp(
+      r'^/poster/(small|medium|large)/(tt\d{7,12})/img$',
+    ).firstMatch(uri.path);
     if (match == null) return null;
     final alternative = match[1] == 'medium' ? 'small' : 'medium';
     note('Metahub', 'alternateSize');

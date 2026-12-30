@@ -384,7 +384,14 @@ class _FrameExportPageState extends State<FrameExportPage> {
     canPop: !_locked,
     child: Scaffold(
       appBar: AppBar(
-        title: const Text('2× 补帧'),
+        title: const Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('2× 补帧'),
+            Text('实验功能（开发中）', style: TextStyle(fontSize: 11)),
+          ],
+        ),
         actions: [
           TextButton(onPressed: _shareLogs, child: const Text('导出日志')),
           TextButton(

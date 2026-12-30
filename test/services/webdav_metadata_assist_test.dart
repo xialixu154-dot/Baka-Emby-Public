@@ -128,6 +128,7 @@ class MetadataFixture implements HttpClientAdapter {
         'original_title': 'Interstellar',
         'release_date': '2014-11-07',
         'poster_path': '/real.jpg',
+        'overview': '经验证的测试简介',
         'adult': false,
         'external_ids': {'imdb_id': 'tt0816692'},
         if (tmdbAlias)
@@ -207,16 +208,19 @@ void main() {
     },
   );
 
-  test('clean title misses do not waste AI tokens on a candidate that cannot change', () async {
-    final f = MetadataFixture(), cache = <String, String>{};
-    final lookup = WebDavPosterLookup(
-      client: Dio()..httpClientAdapter = f,
-      assist: helper(f, cache),
-    );
-    addTearDown(lookup.dispose);
-    expect(await lookup.lookup(title: 'Unknown Film', series: false), isNull);
-    expect(f.aiCalls, 0);
-  });
+  test(
+    'clean title misses do not waste AI tokens on a candidate that cannot change',
+    () async {
+      final f = MetadataFixture(), cache = <String, String>{};
+      final lookup = WebDavPosterLookup(
+        client: Dio()..httpClientAdapter = f,
+        assist: helper(f, cache),
+      );
+      addTearDown(lookup.dispose);
+      expect(await lookup.lookup(title: 'Unknown Film', series: false), isNull);
+      expect(f.aiCalls, 0);
+    },
+  );
 
   test(
     'AI alternate language is independently verified against original title',
@@ -254,40 +258,43 @@ void main() {
       expect(f.aiCalls, 1);
     },
   );
-  test('AI sends only safe batched titles, dedups and caches, then records real usage', () async {
-    final fixture = MetadataFixture(), cache = <String, String>{};
-    final ai = helper(fixture, cache);
-    addTearDown(ai.dispose);
-    const first = MetadataCandidate('Interstellar 1080p', '2014', false);
-    const second = MetadataCandidate('Arrival 720p', '2016', false);
-    final results = await Future.wait([
-      ai.suggest(first),
-      ai.suggest(first),
-      ai.suggest(second),
-    ]);
-    expect(results, ['Interstellar', 'Interstellar', 'Arrival']);
-    expect(fixture.aiCalls, 1);
-    final payload = fixture.requests.single.data as Map;
-    expect(payload['model'], 'deepseek-flash');
-    expect(payload['thinking'], {'type': 'disabled'});
-    final rows =
-        (jsonDecode((payload['messages'] as List).last['content'] as String)
-                as Map)['items']
-            as List;
-    expect(rows.length, 2);
-    expect(rows.first.keys.toSet(), {'id', 'title', 'year', 'type'});
-    expect(await ai.suggest(first), 'Interstellar');
-    expect(fixture.aiCalls, 1);
-    expect(DeepSeekMetadataAssist.usageOf((k) => cache[k]).actual, 123);
-    expect(
-      await ai.suggest(
-        const MetadataCandidate('C:/private/Film.mkv', null, false),
-      ),
-      isNull,
-    );
-    expect(fixture.aiCalls, 1);
-    expect(cache.keys.any((k) => k.contains('Interstellar')), isFalse);
-  });
+  test(
+    'AI sends only safe batched titles, dedups and caches, then records real usage',
+    () async {
+      final fixture = MetadataFixture(), cache = <String, String>{};
+      final ai = helper(fixture, cache);
+      addTearDown(ai.dispose);
+      const first = MetadataCandidate('Interstellar 1080p', '2014', false);
+      const second = MetadataCandidate('Arrival 720p', '2016', false);
+      final results = await Future.wait([
+        ai.suggest(first),
+        ai.suggest(first),
+        ai.suggest(second),
+      ]);
+      expect(results, ['Interstellar', 'Interstellar', 'Arrival']);
+      expect(fixture.aiCalls, 1);
+      final payload = fixture.requests.single.data as Map;
+      expect(payload['model'], 'deepseek-flash');
+      expect(payload['thinking'], {'type': 'disabled'});
+      final rows =
+          (jsonDecode((payload['messages'] as List).last['content'] as String)
+                  as Map)['items']
+              as List;
+      expect(rows.length, 2);
+      expect(rows.first.keys.toSet(), {'id', 'title', 'year', 'type'});
+      expect(await ai.suggest(first), 'Interstellar');
+      expect(fixture.aiCalls, 1);
+      expect(DeepSeekMetadataAssist.usageOf((k) => cache[k]).actual, 123);
+      expect(
+        await ai.suggest(
+          const MetadataCandidate('C:/private/Film.mkv', null, false),
+        ),
+        isNull,
+      );
+      expect(fixture.aiCalls, 1);
+      expect(cache.keys.any((k) => k.contains('Interstellar')), isFalse);
+    },
+  );
   test('AI budget and unsafe/invented candidate protections', () async {
     final f = MetadataFixture(), cache = <String, String>{};
     final ai = helper(f, cache, limit: 1000);
@@ -321,30 +328,33 @@ void main() {
       isFalse,
     );
   });
-  test('AI only after ordinary provider miss; recovered candidate is verified by ordinary provider', () async {
-    final f = MetadataFixture(), cache = <String, String>{};
-    final lookup = WebDavPosterLookup(
-      client: Dio()..httpClientAdapter = f,
-      assist: helper(f, cache),
-    );
-    addTearDown(lookup.dispose);
-    expect(
-      (await lookup.lookup(
-        title: 'Interstellar 1080p',
+  test(
+    'AI only after ordinary provider miss; recovered candidate is verified by ordinary provider',
+    () async {
+      final f = MetadataFixture(), cache = <String, String>{};
+      final lookup = WebDavPosterLookup(
+        client: Dio()..httpClientAdapter = f,
+        assist: helper(f, cache),
+      );
+      addTearDown(lookup.dispose);
+      expect(
+        (await lookup.lookup(
+          title: 'Interstellar 1080p',
+          series: false,
+          year: '2014',
+        ))?.verifiedImdb,
+        'tt0816692',
+      );
+      expect(f.aiCalls, 1);
+      final direct = await lookup.lookup(
+        title: 'Interstellar',
         series: false,
         year: '2014',
-      ))?.verifiedImdb,
-      'tt0816692',
-    );
-    expect(f.aiCalls, 1);
-    final direct = await lookup.lookup(
-      title: 'Interstellar',
-      series: false,
-      year: '2014',
-    );
-    expect(direct?.id, 'tt0816692');
-    expect(f.aiCalls, 1);
-  });
+      );
+      expect(direct?.id, 'tt0816692');
+      expect(f.aiCalls, 1);
+    },
+  );
   test(
     'offline and explicit manual search do not cause billable AI calls',
     () async {
@@ -369,6 +379,47 @@ void main() {
         isNull,
       );
       expect(f.aiCalls, 0);
+    },
+  );
+  test(
+    'lazy synopsis requests only verified title ID, no search or AI',
+    () async {
+      final f = MetadataFixture()..tmdb = true;
+      final lookup = WebDavPosterLookup(
+        client: Dio()..httpClientAdapter = f,
+        tmdbToken: 'fixture-read-token',
+      );
+      addTearDown(lookup.dispose);
+      expect(
+        await lookup.verifiedSynopsis(series: false, title: 'Unverified'),
+        isNull,
+      );
+      expect(f.requests, isEmpty);
+      expect(
+        await lookup.verifiedSynopsis(
+          series: false,
+          title: 'Interstellar',
+          year: '2014',
+          tmdb: '123',
+        ),
+        '经验证的测试简介',
+      );
+      expect(f.requests.map((r) => r.uri.path).toList(), ['/3/movie/123']);
+      expect(
+        await lookup.verifiedSynopsis(
+          series: false,
+          title: 'Wrong',
+          year: '2014',
+          tmdb: '456',
+        ),
+        isNull,
+      );
+      expect(f.aiCalls, 0);
+      expect(f.requests.every((r) => r.uri.host == 'api.themoviedb.org'), true);
+      final roundTrip = PosterMatch.fromJson(
+        const PosterMatch('x', 'TMDB', '123', synopsis: '简介').toJson(),
+      );
+      expect(roundTrip.synopsis, '简介');
     },
   );
   test(

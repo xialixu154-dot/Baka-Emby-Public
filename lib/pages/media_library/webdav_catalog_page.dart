@@ -5,6 +5,10 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:baka/app/navigation.dart';
+import 'package:baka/pages/media_library/webdav_detail_page.dart';
+import 'package:baka/models/bgm.dart';
+import 'package:baka/services/download/download_manager.dart';
+import 'package:baka/services/source/source_repository.dart';
 import 'package:baka/pages/media_library/storage_browser_page.dart';
 import 'package:baka/storage/webdav_playback_request.dart';
 import 'package:baka/playback/domain/playback_request.dart';
@@ -34,6 +38,7 @@ class WebDavCatalogPage extends StatefulWidget {
     this.lookupFactory,
     this.catalogDirectoryOverride,
     this.onPlaybackRequested,
+    this.onDownloadRequested,
     super.key,
   });
   final StorageConfig config;
@@ -44,6 +49,7 @@ class WebDavCatalogPage extends StatefulWidget {
   final WebDavPosterLookup Function()? lookupFactory;
   final Directory? catalogDirectoryOverride;
   final ValueChanged<PlaybackRequest>? onPlaybackRequested;
+  final Future<void> Function(PlaybackRequest, List<int>)? onDownloadRequested;
   @override
   WebDavCatalogPageState createState() => WebDavCatalogPageState();
 }
@@ -249,8 +255,9 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
       await updated.save();
     } catch (_) {
       if (mounted)
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('无法安全保存配置，请重试')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('无法安全保存配置，请重试')));
       return;
     }
     if (!mounted) return;
@@ -1102,8 +1109,9 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
 
   Future<void> _manualCorrect(WebDavTitle t) async {
     if (!_onlinePosters) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('请先开启联网匹配海报')));
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('请先开启联网匹配海报')));
       return;
     }
     final name = TextEditingController(text: t.metadataTitle ?? t.title),
@@ -1191,8 +1199,9 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
     }
     if (query == null || !mounted) return;
     final epoch = _artEpoch, lookup = _posterLookup;
-    ScaffoldMessenger.of(context)
-        .showSnackBar(const SnackBar(content: Text('正在核对真实影视资料…')));
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('正在核对真实影视资料…')));
     final match = await lookup.lookup(
       title: query.$1,
       series: t.series,
@@ -1271,8 +1280,9 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
       );
     } catch (_) {
       if (mounted)
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('无法保存手动匹配')));
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('无法保存手动匹配')));
       return;
     }
     if (!mounted) return;
@@ -1556,8 +1566,9 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
 
   void _play(WebDavTitle t, WebDavEpisode e) {
     if (!_provider.isAuthorizedMediaPath(e.path)) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('该媒体不在授权目录内')));
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('该媒体不在授权目录内')));
       return;
     }
     final request = createWebDavPlaybackRequest(_provider, t, e);
@@ -1570,14 +1581,63 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
     NavigationService.toPlayback(context, request, autoMatch: false);
   }
 
+  Future<String?> _detailSynopsis(WebDavTitle t) async {
+    final cached =
+        (_readMatch(_manualKey(t)) ?? _readMatch(_titleKey(t)))?.synopsis;
+    if (cached?.trim().isNotEmpty == true) return cached;
+    if (!_onlinePosters || _posterLookup.tmdbToken?.isNotEmpty != true)
+      return null;
+    final imdb = t.verifiedImdb ? t.imdb : null;
+    final tmdb = t.verifiedTmdb ? t.tmdb : null;
+    if (!WebDavPosterLookup.validTmdbId(tmdb) &&
+        !WebDavPosterLookup.validImdbId(imdb))
+      return null;
+    final key =
+        'synopsis:v1:${t.series ? "series" : "movie"}:${tmdb ?? ""}:${imdb ?? ""}';
+    try {
+      final saved = _posterCache?.get(key);
+      if (saved != null) {
+        final value = jsonDecode(saved);
+        if (value is Map) {
+          final text = PosterMatch.cleanSynopsis(value['text']);
+          if (text != null) return text;
+          final time = value['at'];
+          if (time is int &&
+              DateTime.now().millisecondsSinceEpoch - time < 300000)
+            return null;
+        }
+      }
+    } catch (_) {}
+    final scope = _provider.routeScope;
+    final lookup = _posterLookup;
+    final result = await lookup.verifiedSynopsis(
+      series: t.series,
+      title: t.metadataTitle ?? t.title,
+      year: t.year,
+      imdb: imdb,
+      tmdb: tmdb,
+    );
+    if (!mounted ||
+        scope != _provider.routeScope ||
+        !identical(lookup, _posterLookup))
+      return null;
+    try {
+      await _posterCache?.put(
+        key,
+        jsonEncode({
+          'text': result,
+          'at': DateTime.now().millisecondsSinceEpoch,
+        }),
+      );
+    } catch (_) {}
+    return result;
+  }
+
   void _choose(WebDavTitle t) {
-    // Selecting a search result also commits the query, unlike typing.
     if (_query.trim().isNotEmpty) unawaited(_submitSearch(_query));
-    if (!t.series && t.episodes.length == 1) {
-      _play(t, t.episodes.single);
-      return;
-    }
-    final entries = t.orderedEpisodes;
+    final entries = t.orderedEpisodes
+        .where((e) => _provider.isAuthorizedMediaPath(e.path))
+        .toList(growable: false);
     WebDavEpisode? resume;
     try {
       final first = entries
@@ -1595,65 +1655,59 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
     } catch (
       _
     ) {} // History may not be initialized in an isolated widget fixture.
-    final continueEpisode = resume;
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      builder: (ctx) => SafeArea(
-        child: SizedBox(
-          height: MediaQuery.sizeOf(ctx).height * .68,
-          child: Column(
-            children: [
-              ListTile(
-                title: Text(t.title),
-                subtitle: Text('共 ' + entries.length.toString() + ' 集'),
-              ),
-              if (continueEpisode != null)
-                ListTile(
-                  leading: const Icon(Icons.play_arrow_rounded),
-                  title: const Text('继续观看'),
-                  subtitle: Text(
-                    continueEpisode.episode == null
-                        ? continueEpisode.name
-                        : '第 ${continueEpisode.season ?? 1} 季 · 第 ${continueEpisode.episode} 集',
-                  ),
-                  onTap: () {
-                    Navigator.pop(ctx);
-                    _play(t, continueEpisode);
-                  },
-                ),
-              Expanded(
-                child: ListView.builder(
-                  itemCount: entries.length,
-                  itemBuilder: (ctx, i) {
-                    final e = entries[i];
-                    final label = e.episode == null
-                        ? e.name
-                        : '第 ' +
-                              (e.season ?? 1).toString() +
-                              ' 季 · 第 ' +
-                              e.episode.toString() +
-                              ' 集';
-                    return ListTile(
-                      leading: const Icon(Icons.play_circle_outline),
-                      title: Text(label),
-                      subtitle: e.episode == null
-                          ? null
-                          : Text(
-                              e.name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                      onTap: () {
-                        Navigator.pop(ctx);
-                        _play(t, e);
-                      },
-                    );
-                  },
-                ),
-              ),
-            ],
-          ),
+    final scope = _provider.routeScope;
+    final cachedSynopsis =
+        (_readMatch(_manualKey(t)) ?? _readMatch(_titleKey(t)))?.synopsis;
+    final synopsisFuture = cachedSynopsis == null ? _detailSynopsis(t) : null;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => WebDavDetailPage(
+          title: t,
+          episodes: entries,
+          resume: resume,
+          // Reuse the visible card artwork; the optional description uses
+          // only a single verified ID request, never a directory rescan.
+          poster: _images[_artKey(t)],
+          synopsis: cachedSynopsis,
+          synopsisFuture: synopsisFuture,
+          onPlay: (episode) {
+            if (mounted && scope == _provider.routeScope) _play(t, episode);
+          },
+          onDownload: (episodes) async {
+            if (!mounted ||
+                scope != _provider.routeScope ||
+                episodes.isEmpty ||
+                episodes.any((e) => !_provider.isAuthorizedMediaPath(e.path))) {
+              throw StateError('当前媒体不在授权目录内');
+            }
+            final request = createWebDavPlaybackRequest(
+              _provider,
+              t,
+              episodes.first,
+            );
+            if (request == null) throw StateError('当前媒体不可用');
+            final paths = episodes.map((e) => e.path).toSet();
+            final indexes = [
+              for (var i = 0; i < request.episodes.length; i++)
+                if (paths.contains(request.episodeAt(i)?.lineAt(1))) i,
+            ];
+            if (indexes.isEmpty) throw StateError('当前媒体不可用');
+            final callback = widget.onDownloadRequested;
+            if (callback != null) {
+              await callback(request, indexes);
+            } else {
+              await downloads.enqueueEpisodes(
+                request,
+                indexes,
+                sources: sourceRepository,
+                bgmInfo: Future.value(const BgmInfo()),
+              );
+            }
+            if (mounted)
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(content: Text('已提交下载请求，已有任务不会重复添加')),
+              );
+          },
         ),
       ),
     );
@@ -2059,11 +2113,9 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
                                                       bytes,
                                                       fit: BoxFit.cover,
                                                       cacheWidth: 320,
-                                                      errorBuilder: (
-                                                        _,
-                                                        __,
-                                                        ___,
-                                                      ) => fallback,
+                                                      errorBuilder:
+                                                          (_, __, ___) =>
+                                                              fallback,
                                                     );
                                             },
                                           ),
