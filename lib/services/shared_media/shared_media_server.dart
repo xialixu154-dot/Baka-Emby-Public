@@ -268,8 +268,10 @@ class _Entry {
     this.size,
     this.modified, {
     this.group,
+    this.resumeId,
+    this.resumeRevision,
   });
-  final String? group;
+  final String? group, resumeId, resumeRevision;
   final String id;
   final SharedLibraryItem item;
   final String path;
@@ -278,6 +280,10 @@ class _Entry {
   Map<String, dynamic> metadata() => {
     'id': id,
     if (group != null) 'group': group,
+    if (resumeId != null && resumeRevision != null) ...{
+      'resumeId': resumeId,
+      'resumeRevision': resumeRevision,
+    },
     'title': sharedMediaLabel(item.title),
     'episode': item.episode == null
         ? null
@@ -318,6 +324,7 @@ class SharedMediaServer {
   static const maxConcurrentRequests = 8;
   static const streamChunkSize = 128 * 1024;
   static const verifiedChunkSize = 4 * 1024 * 1024;
+  static const maxDigestRange = 8 * verifiedChunkSize;
 
   bool get running => !_closed;
   SharedMediaPairing get pairing {
@@ -336,6 +343,7 @@ class SharedMediaServer {
     bool allowLoopbackForTesting = false,
     DownloadBandwidthGovernor? bandwidth,
     bool Function()? isCurrent,
+    List<int>? resumeKey,
   }) async {
     if (!isSharedMediaPrivateAddress(
           host,
@@ -364,6 +372,11 @@ class SharedMediaServer {
     } catch (_) {
       throw const SharedMediaStartException(SharedMediaStartStage.storage);
     }
+    final resumeHmac = resumeKey == null || resumeKey.length != 32
+        ? null
+        : Hmac(sha256, List<int>.of(resumeKey));
+    String? opaqueResume(List<Object> fields) =>
+        resumeHmac?.convert(utf8.encode(jsonEncode(fields))).toString();
     final entries = <String, _Entry>{};
     final groups = <String, String>{};
     final groupIds = <String>{};
@@ -392,6 +405,15 @@ class SharedMediaServer {
           path.$2.size,
           path.$2.modified,
           group: group,
+          // Path identifies the app-owned slot, revision identifies the
+          // representation. Neither raw path, mtime nor key leaves the host.
+          resumeId: opaqueResume(['slot-v1', path.$1]),
+          resumeRevision: opaqueResume([
+            'revision-v1',
+            path.$1,
+            path.$2.size,
+            path.$2.modified.microsecondsSinceEpoch,
+          ]),
         );
       } catch (_) {
         // Invalid/stale records never become remotely visible.
@@ -587,13 +609,19 @@ class SharedMediaServer {
         await response.close();
         return;
       }
-      final route = RegExp(r'^/v1/media/([A-Za-z0-9_-]{22})$').firstMatch(raw);
-      final entry = route == null ? null : _entries[route.group(1)!];
+      final route = RegExp(
+        r'^/v1/(media|digest)/([A-Za-z0-9_-]{22})$',
+      ).firstMatch(raw);
+      final entry = route == null ? null : _entries[route.group(2)!];
       if (entry == null || !await _available(entry)) {
         await _empty(response, HttpStatus.notFound);
         return;
       }
-      await _serveMedia(request, entry);
+      if (route!.group(1) == 'digest') {
+        await _serveDigest(request, entry);
+      } else {
+        await _serveMedia(request, entry);
+      }
     } catch (_) {
       // Never leak request URLs, token, filenames, OS paths or TLS details.
       // If part of a payload was sent, disconnect rather than returning data
@@ -724,6 +752,93 @@ class SharedMediaServer {
         response.persistentConnection = false;
       }
       await response.close();
+    } finally {
+      _opened.remove(reader);
+      try {
+        await reader.close();
+      } catch (_) {}
+    }
+  }
+
+  /// Proof of the existing prefix, not video data. Hash each normal journal
+  /// block, then hash their concatenated binary digests. Auth, canonical file
+  /// ownership, revision and host playback priority are checked every batch.
+  Future<void> _serveDigest(HttpRequest request, _Entry entry) async {
+    final response = request.response;
+    final limits = request.headers[HttpHeaders.rangeHeader];
+    final range = limits == null ? null : _parseRange(limits, entry.size);
+    final verify = request.headers['X-Baka-Verify-Sha256'];
+    if (entry.resumeId == null ||
+        request.method != 'GET' ||
+        range == null ||
+        verify == null ||
+        verify.length != 1 ||
+        verify.single != '1' ||
+        range.$1 % verifiedChunkSize != 0 ||
+        (range.$2 + 1 != entry.size &&
+            (range.$2 + 1) % verifiedChunkSize != 0) ||
+        range.$2 - range.$1 + 1 > maxDigestRange) {
+      await _empty(response, HttpStatus.badRequest);
+      return;
+    }
+    final first = range.$1, last = range.$2;
+    bool playbackActive() =>
+        _bandwidth.policy.hold || _bandwidth.policy.bytesPerSecond != null;
+    Future<void> defer() async {
+      response.headers.set('X-Baka-Transfer-Wait', 'playback');
+      response.headers.set('Retry-After', '1');
+      await _empty(response, HttpStatus.serviceUnavailable);
+    }
+
+    if (playbackActive()) {
+      await defer();
+      return;
+    }
+    final reader = await File(entry.path).open(mode: FileMode.read);
+    _opened.add(reader);
+    try {
+      if (!await _available(entry) || await reader.length() != entry.size) {
+        await _empty(response, HttpStatus.notFound);
+        return;
+      }
+      await reader.setPosition(first);
+      final digests = BytesBuilder(copy: false);
+      var remaining = last - first + 1;
+      while (remaining > 0) {
+        if (_closed || !entry.item.isStillAuthorized()) {
+          await _empty(response, HttpStatus.notFound);
+          return;
+        }
+        if (playbackActive()) {
+          await defer();
+          return;
+        }
+        final expected = min(remaining, verifiedChunkSize);
+        final data = await reader.read(expected);
+        if (data.length != expected) {
+          await _empty(response, HttpStatus.notFound);
+          return;
+        }
+        digests.add(sha256.convert(data).bytes);
+        remaining -= expected;
+      }
+      if (!await _available(entry) || await reader.length() != entry.size) {
+        await _empty(response, HttpStatus.notFound);
+        return;
+      }
+      if (playbackActive()) {
+        await defer();
+        return;
+      }
+      response.headers.set(
+        HttpHeaders.contentRangeHeader,
+        'bytes $first-$last/${entry.size}',
+      );
+      response.headers.set(
+        'X-Baka-Digest-Sha256',
+        sha256.convert(digests.takeBytes()).toString(),
+      );
+      await _empty(response, HttpStatus.partialContent);
     } finally {
       _opened.remove(reader);
       try {

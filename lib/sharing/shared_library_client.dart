@@ -86,6 +86,8 @@ class SharedLibraryItem {
     required this.filename,
     this.season,
     this.group,
+    this.resumeId,
+    this.resumeRevision,
   });
   factory SharedLibraryItem._fromJson(Map<dynamic, dynamic> row) {
     final id = row['id'];
@@ -95,6 +97,8 @@ class SharedLibraryItem {
     final filename = row['filename'];
     final season = row['season'];
     final group = row['group'];
+    final resumeId = row['resumeId'];
+    final resumeRevision = row['resumeRevision'];
     bool text(Object? s, int max) =>
         s is String &&
         s.length <= max &&
@@ -102,6 +106,12 @@ class SharedLibraryItem {
     if (id is! String ||
         !_safeId.hasMatch(id) ||
         (group != null && (group is! String || !_safeId.hasMatch(group))) ||
+        (resumeId == null) != (resumeRevision == null) ||
+        (resumeId != null &&
+            (resumeId is! String || !_certFingerprint.hasMatch(resumeId))) ||
+        (resumeRevision != null &&
+            (resumeRevision is! String ||
+                !_certFingerprint.hasMatch(resumeRevision))) ||
         !text(title, 512) ||
         (title as String).trim().isEmpty ||
         !text(episode, 256) ||
@@ -124,12 +134,14 @@ class SharedLibraryItem {
       filename: filename,
       season: season as int?,
       group: group as String?,
+      resumeId: resumeId as String?,
+      resumeRevision: resumeRevision as String?,
     );
   }
   final String id, title, episode, filename;
   final int size;
   final int? season;
-  final String? group;
+  final String? group, resumeId, resumeRevision;
 }
 
 String sharedHistoryIdentity(
@@ -335,6 +347,58 @@ class SharedLibraryClient {
     } catch (_) {
       throw const SharedLibraryException('接收中断，可稍后继续');
     }
+  }
+
+  static const maxDigestRange = 8 * verifiedChunkSize;
+
+  /// A bounded hash of the remote journal-block digests. No media body is
+  /// transferred, even for an 80GB interrupted copy.
+  Future<String> readPrefixDigest(
+    SharedLibraryItem item,
+    int offset,
+    int length,
+  ) async {
+    if (_closed ||
+        !identical(_items[item.id], item) ||
+        item.resumeId == null ||
+        offset < 0 ||
+        offset % verifiedChunkSize != 0 ||
+        length <= 0 ||
+        length > maxDigestRange ||
+        offset >= item.size ||
+        length > item.size - offset ||
+        (offset + length != item.size && length % verifiedChunkSize != 0)) {
+      throw const SharedLibraryException('续传校验区间无效');
+    }
+    final end = offset + length - 1;
+    final response = await _request(
+      'GET',
+      ['v1', 'digest', item.id],
+      range: 'bytes=$offset-$end',
+      verifyChunk: true,
+    );
+    if (response.statusCode == HttpStatus.serviceUnavailable) {
+      final reason = response.headers.value('X-Baka-Transfer-Wait');
+      if (reason == 'playback' || reason == 'busy') {
+        await response.listen(null).cancel();
+        throw SharedTransferDeferred(reason == 'playback');
+      }
+    }
+    final digest = response.headers.value('X-Baka-Digest-Sha256');
+    final encoding = response.headers.value(HttpHeaders.contentEncodingHeader);
+    if (response.statusCode != 206 ||
+        response.contentLength != 0 ||
+        response.headers.value(HttpHeaders.contentRangeHeader) !=
+            'bytes $offset-$end/${item.size}' ||
+        (encoding != null && encoding.toLowerCase() != 'identity') ||
+        digest == null ||
+        !_certFingerprint.hasMatch(digest)) {
+      await response.listen(null).cancel();
+      throw const SharedLibraryException('续传校验失败，已保留下载进度');
+    }
+    await response.drain<void>().timeout(const Duration(seconds: 15));
+    if (_closed) throw const SharedLibraryException('连接已断开，请重新配对');
+    return digest;
   }
 
   Future<SharedLibraryPlayback> open(SharedLibraryItem item) async {

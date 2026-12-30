@@ -92,6 +92,7 @@ Future<SharedMediaServer> start(
   List<SharedLibraryItem> items, {
   int port = 0,
   DownloadBandwidthGovernor? bandwidth,
+  List<int>? resumeKey,
 }) async => SharedMediaServer.start(
   host: InternetAddress.loopbackIPv4,
   port: port,
@@ -100,6 +101,7 @@ Future<SharedMediaServer> start(
   candidates: items,
   allowLoopbackForTesting: true,
   bandwidth: bandwidth,
+  resumeKey: resumeKey,
 );
 Future<List<Map>> library(HttpClient c, SharedMediaPairing pair) async {
   final res = await request(c, pair, '/v1/library');
@@ -115,6 +117,10 @@ Future<List<Map>> library(HttpClient c, SharedMediaPairing pair) async {
 class CountingSharedClient extends guest.SharedLibraryClient {
   CountingSharedClient(super.pairing);
   final lengths=<int>[];
+  final proofRanges=<(int,int)>[];
+  @override Future<String> readPrefixDigest(guest.SharedLibraryItem item,int offset,int length){
+    proofRanges.add((offset,length));return super.readPrefixDigest(item,offset,length);
+  }
   @override Future<Uint8List> readVerifiedChunk(guest.SharedLibraryItem item,int offset,int length){
     lengths.add(length);return super.readVerifiedChunk(item,offset,length);
   }
@@ -635,6 +641,129 @@ void main() {
     final path=await copy(again,same,SharedTransferControl());
     expect(adopts,1);expect(begin,end);expect(await File(path).length(),sourceBytes.length);
     expect(await original.readAsBytes(),sourceBytes);expect(await partial.exists(),isFalse);expect(await journal.exists(),isFalse);
+  });
+
+  test('new TLS session resumes only after bounded proof without retransmitting existing media', () async {
+    const chunk = guest.SharedLibraryClient.verifiedChunkSize;
+    const kept = chunk * 9;
+    final bytes = Uint8List(chunk * 10 + 31);
+    for (var i=0;i<bytes.length;i++) { bytes[i]=i%251; }
+    final source = await File(p.join(root.path, 'reconnect.mkv')).writeAsBytes(bytes);
+    final directory = Directory(p.join(root.path, 'received'));
+    final key = List<int>.generate(32, (i) => i + 1);
+    final first = await start(root, [item(source)], resumeKey: key);
+    addTearDown(first.stop);
+    CountingSharedClient connect(SharedMediaServer server) => CountingSharedClient(
+      guest.SharedLibraryPairing.fromJson(server.pairing.toJson(), allowLoopbackForTesting: true));
+    final a = connect(first); addTearDown(a.close);
+    final old = (await a.list()).single;
+    expect(old.resumeId, matches(RegExp(r'^[0-9a-f]{64}$')));
+    final control = SharedTransferControl();
+    const transfer = OfflineSharedTransfer();
+    Future<String> copy(CountingSharedClient client, guest.SharedLibraryItem media,
+        SharedTransferControl c, {bool pause = false}) => transfer.receive(
+      client: client, item: media, directory: directory,
+      availableBytes: () async => 100 * 1024 * 1024, control: c,
+      onProgress: (received, _) { if (pause && received == kept) c.pause(); },
+      adopt: (path, _) async { expect(await File(path).readAsBytes(), bytes); return true; });
+    await expectLater(copy(a, old, control, pause: true), throwsA(isA<SharedTransferPaused>()));
+    final id = OfflineSharedTransfer.stableId(a, old);
+    final oldPartial = File(p.join(directory.path, 'shared-$id.part'));
+    expect(await oldPartial.length(), kept);
+    await a.close(); await first.stop();
+
+    final second = await start(root, [item(source)], resumeKey: key);
+    addTearDown(second.stop);
+    final b = connect(second); addTearDown(b.close);
+    final fresh = (await b.list()).single;
+    expect(fresh.id, isNot(old.id));
+    expect(b.pairing.fingerprint, isNot(a.pairing.fingerprint));
+    expect(fresh.resumeId, old.resumeId);
+    expect(fresh.resumeRevision, old.resumeRevision);
+    expect(OfflineSharedTransfer.stableId(b, fresh), id);
+    final digest = await b.readPrefixDigest(fresh, 0, chunk);
+    expect(digest, sha256.convert(sha256.convert(bytes.sublist(0, chunk)).bytes).toString());
+    await expectLater(b.readPrefixDigest(fresh, 1, chunk), throwsA(isA<guest.SharedLibraryException>()));
+    b.proofRanges.clear();
+    final result = await copy(b, fresh, SharedTransferControl());
+    expect(b.proofRanges, [(0, chunk * 8), (chunk * 8, chunk)]);
+    expect(b.lengths.fold<int>(0, (sum, n) => sum + n), bytes.length - kept);
+    expect(await File(result).readAsBytes(), bytes);
+    expect(await oldPartial.exists(), isFalse);
+  });
+
+  test('72 GiB sparse file digest proof and verified range use exact 64-bit offsets', () async {
+    const offset=72*1024*1024*1024, count=31;
+    final payload=List<int>.generate(count,(i)=>i+1);
+    final source=File(p.join(root.path,'large-resume.mkv'));
+    final out=await source.open(mode:FileMode.write);
+    try {await out.truncate(offset+count);await out.setPosition(offset);await out.writeFrom(payload);}
+    finally {await out.close();}
+    final server=await start(root,[item(source)],resumeKey:List<int>.filled(32,7));
+    addTearDown(server.stop);
+    final c=guest.SharedLibraryClient(guest.SharedLibraryPairing.fromJson(
+      server.pairing.toJson(),allowLoopbackForTesting:true));
+    addTearDown(c.close);
+    final media=(await c.list()).single;
+    expect(media.size,offset+count);
+    expect(await c.readPrefixDigest(media,offset,count),
+      sha256.convert(sha256.convert(payload).bytes).toString());
+    expect(await c.readVerifiedChunk(media,offset,count),payload);
+  });
+
+  test('changed source revision or same-revision altered bytes never erase partial', () async {
+    const chunk = guest.SharedLibraryClient.verifiedChunkSize;
+    final source = File(p.join(root.path, 'changed.mkv'));
+    final bytes = Uint8List(chunk + 123)..fillRange(0, chunk + 123, 7);
+    final originalTime = DateTime.utc(2025, 1, 1);
+    await source.writeAsBytes(bytes); await source.setLastModified(originalTime);
+    final key = List<int>.filled(32, 6);
+    final directory = Directory(p.join(root.path, 'received'));
+    final hostGovernor = DownloadBandwidthGovernor();
+    addTearDown(hostGovernor.dispose);
+    Future<(SharedMediaServer, CountingSharedClient, guest.SharedLibraryItem)> session() async {
+      final server = await start(root, [item(source)], resumeKey: key, bandwidth: hostGovernor);
+      addTearDown(server.stop);
+      final client = CountingSharedClient(guest.SharedLibraryPairing.fromJson(
+        server.pairing.toJson(), allowLoopbackForTesting: true));
+      addTearDown(client.close);
+      return (server, client, (await client.list()).single);
+    }
+    const transfer = OfflineSharedTransfer();
+    Future<String> copy(CountingSharedClient client, guest.SharedLibraryItem media, SharedTransferControl control, {bool pause = false}) => transfer.receive(
+      client: client, item: media, directory: directory,
+      availableBytes: () async => 100 * 1024 * 1024, control: control,
+      onProgress: (n, _) { if (pause && n == chunk) control.pause(); },
+      adopt: (_, __) async { fail('must never adopt a changed source'); });
+    final (server, a, old) = await session();
+    await expectLater(copy(a, old, SharedTransferControl(), pause: true), throwsA(isA<SharedTransferPaused>()));
+    await a.close(); await server.stop();
+    final id = OfflineSharedTransfer.stableId(a, old);
+    final part = File(p.join(directory.path,'shared-$id.part'));
+    final journal = File(p.join(directory.path,'shared-$id.digests'));
+    final before = await part.readAsBytes(), hashBefore = await journal.readAsBytes();
+    await source.setLastModified(DateTime.utc(2025, 2, 1));
+    final (changed, b, newer) = await session();
+    expect(newer.resumeId, old.resumeId);
+    expect(newer.resumeRevision, isNot(old.resumeRevision));
+    await expectLater(copy(b, newer, SharedTransferControl()), throwsA(isA<guest.SharedLibraryException>()));
+    expect(b.lengths, isEmpty);
+    await b.close(); await changed.stop();
+    bytes[0] = 8; await source.writeAsBytes(bytes); await source.setLastModified(originalTime);
+    final (_, c, disguised) = await session();
+    expect(disguised.resumeRevision, old.resumeRevision);
+    final hostOwner = Object(); demand(hostGovernor, hostOwner);
+    await expectLater(c.readPrefixDigest(disguised, 0, chunk),
+        throwsA(isA<guest.SharedTransferDeferred>()));
+    hostGovernor.remove(hostOwner);
+    await expectLater(copy(c, disguised, SharedTransferControl()), throwsA(isA<guest.SharedLibraryException>()));
+    expect(c.lengths, isEmpty);
+    expect(await part.readAsBytes(), before);
+    expect(await journal.readAsBytes(), hashBefore);
+    expect(await transfer.clearIncomplete(directory), 1);
+    expect(await part.exists(), isFalse);
+    expect(await journal.exists(), isFalse);
+    expect(await File(p.join(directory.path,'shared-$id.revision')).exists(), isFalse);
   });
 
   test('failed adoption leaves verified original for retry', ()async{

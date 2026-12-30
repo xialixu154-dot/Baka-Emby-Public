@@ -24,7 +24,9 @@ typedef SharedTransferProgress=void Function(int received,int total);
 class OfflineSharedTransfer {
   const OfflineSharedTransfer();
   static String stableId(SharedLibraryClient client, SharedLibraryItem item)=>
-    sha256.convert(utf8.encode('baka-share-v1:${client.pairing.fingerprint}:${item.id}:${item.size}')).toString();
+    sha256.convert(utf8.encode(item.resumeId != null && item.resumeRevision != null
+      ? 'baka-share-v2:${item.resumeId}'
+      : 'baka-share-v1:${client.pairing.fingerprint}:${item.id}:${item.size}')).toString();
   static const _exts={'.mp4','.m4v','.mov','.mkv','.webm','.avi','.ts','.m2ts','.flv','.wmv','.rm','.rmvb','.mpg','.mpeg','.3gp','.vob'};
   static const _chunk=SharedLibraryClient.verifiedChunkSize;
   static const _digestBytes=32;
@@ -32,7 +34,7 @@ class OfflineSharedTransfer {
   static final _partialName=RegExp(r'^shared-([a-f0-9]{64})\.part$');
   static final _completedName=RegExp(r'^shared-([a-f0-9]{64})(\.[a-z0-9]+)$');
 
-  Future<List<(File,File?,int)>> _incomplete(Directory directory) async {
+  Future<List<(File,File?,File?,int)>> _incomplete(Directory directory) async {
     if(!await directory.exists())return const [];
     final entries=await directory.list(followLinks:false).toList();
     final completed=<String>{};
@@ -40,7 +42,7 @@ class OfflineSharedTransfer {
       final match=_completedName.firstMatch(p.basename(entry.path));
       if(match!=null&&_exts.contains(match.group(2)))completed.add(match.group(1)!);
     }
-    final result=<(File,File?,int)>[];
+    final result=<(File,File?,File?,int)>[];
     for(final entry in entries){
       final match=_partialName.firstMatch(p.basename(entry.path));
       if(match==null||completed.contains(match.group(1))||
@@ -48,24 +50,28 @@ class OfflineSharedTransfer {
       final part=File(entry.path);
       final journal=File(p.join(directory.path,'shared-${match.group(1)}.digests'));
       final regular=await FileSystemEntity.type(journal.path,followLinks:false)==FileSystemEntityType.file;
-      result.add((part,regular?journal:null,await part.length()+(regular?await journal.length():0)));
+      final revision=File(p.join(directory.path,'shared-${match.group(1)}.revision'));
+      final revisionRegular=await FileSystemEntity.type(revision.path,followLinks:false)==FileSystemEntityType.file;
+      result.add((part,regular?journal:null,revisionRegular?revision:null,
+        await part.length()+(regular?await journal.length():0)+(revisionRegular?await revision.length():0)));
     }
     return result;
   }
   Future<({int count,int bytes})> incompleteSummary(Directory directory) async{
     if(_active)throw const SharedLibraryException('请先暂停当前接收');
     final rows=await _incomplete(directory);
-    return(count:rows.length,bytes:rows.fold<int>(0,(n,r)=>n+r.$3));
+    return(count:rows.length,bytes:rows.fold<int>(0,(n,r)=>n+r.$4));
   }
   Future<int> clearIncomplete(Directory directory) async{
     if(_active)throw const SharedLibraryException('请先暂停当前接收');
     _active=true;
     var removed=0;
     try{
-      for(final(part,journal,_) in await _incomplete(directory)){
+      for(final(part,journal,revision,_) in await _incomplete(directory)){
         if(await FileSystemEntity.type(part.path,followLinks:false)!=FileSystemEntityType.file)continue;
         await part.delete(); removed++;
         if(journal!=null&&await FileSystemEntity.type(journal.path,followLinks:false)==FileSystemEntityType.file)await journal.delete();
+        if(revision!=null&&await FileSystemEntity.type(revision.path,followLinks:false)==FileSystemEntityType.file)await revision.delete();
       }
       return removed;
     }finally{_active=false;}
@@ -89,27 +95,50 @@ class OfflineSharedTransfer {
     final finalFile=File(p.join(directory.path,'shared-$id$ext'));
     final part=File(p.join(directory.path,'shared-$id.part'));
     final journal=File(p.join(directory.path,'shared-$id.digests'));
+    final revision=File(p.join(directory.path,'shared-$id.revision'));
     RandomAccessFile? writer,hashes;
     var foregroundRequested=false;
     try{
       if(beginForeground!=null){foregroundRequested=true;await beginForeground();}
       if(control.cancelled)throw const SharedTransferPaused();
       await directory.create(recursive:true);
-      for(final file in [finalFile,part,journal]){
+      for(final file in [finalFile,part,journal,revision]){
         final type=await FileSystemEntity.type(file.path,followLinks:false);
         if(type!=FileSystemEntityType.notFound&&type!=FileSystemEntityType.file)throw const SharedLibraryException('缓存文件状态异常');
       }
+      // A different revision must not truncate, overwrite or silently start
+      // from zero. The user may explicitly clear this unfinished copy.
+      if(await finalFile.exists()&&!await journal.exists()){
+        throw const SharedLibraryException('此影片已接收，请查看本机下载记录');
+      }
+      final remoteRevision=item.resumeRevision;
+      if(remoteRevision!=null){
+        final existing=await part.exists()||await finalFile.exists();
+        if(existing){
+          if(!await revision.exists()||await revision.length()!=64||
+              await revision.readAsString()!=remoteRevision){
+            throw const SharedLibraryException('对方原文件已变更或续传记录不完整，已保留本机文件');
+          }
+        }else{
+          await revision.writeAsString(remoteRevision,flush:true);
+        }
+      }
       if(await finalFile.exists()){
         if(!await journal.exists()||await finalFile.length()!=item.size||
-          await _verifiedPrefix(finalFile,journal,item.size,control,onProgress)!=item.size)
+          await _verifiedPrefix(finalFile,journal,item.size,control,onProgress,limiter,onWaiting)!=item.size)
           throw const SharedLibraryException('此影片已存在或缓存状态异常，请查看下载记录');
+        if(remoteRevision!=null)await _proveRemotePrefix(client,item,journal,item.size,limiter,control,onWaiting);
         if(!await adopt(finalFile.path,id))throw const SharedLibraryException('影片已接收，加入缓存失败，请重试');
         try{await journal.delete();}catch(_){}
+        if(remoteRevision!=null){try{await revision.delete();}catch(_){}}
         return finalFile.path;
       }
       if(!await part.exists())await part.create();
       if(!await journal.exists())await journal.create();
-      var received=await _verifiedPrefix(part,journal,item.size,control,onProgress);
+      var received=await _verifiedPrefix(part,journal,item.size,control,onProgress,limiter,onWaiting);
+      if(remoteRevision!=null&&received>0){
+        await _proveRemotePrefix(client,item,journal,received,limiter,control,onWaiting);
+      }
       final disk=await availableBytes();
       final chunksLeft=(item.size-received+_chunk-1)~/_chunk;
       if(disk<item.size-received+chunksLeft*_digestBytes+_reserve)throw const SharedLibraryException('手机剩余空间不足');
@@ -139,6 +168,7 @@ class OfflineSharedTransfer {
       await part.rename(finalFile.path);
       if(!await adopt(finalFile.path,id))throw const SharedLibraryException('影片已接收，加入缓存失败，请重试');
       try{await journal.delete();}catch(_){}
+      if(remoteRevision!=null){try{await revision.delete();}catch(_){}}
       return finalFile.path;
     }finally{
       try{await writer?.close();}catch(_){}
@@ -185,7 +215,55 @@ class OfflineSharedTransfer {
     }
     return block;
   }
-  Future<int> _verifiedPrefix(File part,File journal,int total,SharedTransferControl control,SharedTransferProgress progress) async{
+  Future<void> _waitForVerification(
+      DownloadBandwidthGovernor limiter,SharedTransferControl control,
+      void Function(String)? onWaiting) async{
+    while(limiter.policy.hold||limiter.policy.bytesPerSecond!=null){
+      if(control.cancelled)throw const SharedTransferPaused();
+      onWaiting?.call('本机播放优先，等待续传校验');
+      await Future<void>.delayed(const Duration(milliseconds:200));
+    }
+    if(control.cancelled)throw const SharedTransferPaused();
+  }
+
+  Future<void> _proveRemotePrefix(SharedLibraryClient client,SharedLibraryItem item,
+      File journal,int verified,DownloadBandwidthGovernor limiter,SharedTransferControl control,
+      void Function(String)? onWaiting) async{
+    final hashes=await journal.open();
+    try{
+      var checked=0;
+      while(checked<verified){
+        await _waitForVerification(limiter,control,onWaiting);
+        final length=min(verified-checked,SharedLibraryClient.maxDigestRange);
+        final count=(length+_chunk-1)~/_chunk;
+        final local=await hashes.read(count*_digestBytes);
+        if(local.length!=count*_digestBytes)throw const SharedLibraryException('续传记录不完整，已保留本机文件');
+        final expected=sha256.convert(local).toString();
+        var backoff=5;
+        while(true){
+          await _waitForVerification(limiter,control,onWaiting);
+          try{
+            onWaiting?.call('正在确认已下载部分，无需重新传输');
+            final actual=await client.readPrefixDigest(item,checked,length);
+            if(control.cancelled)throw const SharedTransferPaused();
+            if(actual!=expected)throw const SharedLibraryException('原文件内容已变更，已保留本机下载进度');
+            break;
+          }on SharedTransferDeferred catch(wait){
+            onWaiting?.call(wait.playback?'对方播放优先，等待续传校验':'共享手机繁忙，等待续传校验');
+            for(var i=0;i<backoff;i++){
+              if(control.cancelled)throw const SharedTransferPaused();
+              await Future<void>.delayed(const Duration(milliseconds:200));
+            }
+            backoff=min(25,backoff*2);
+          }
+        }
+        checked+=length;
+      }
+    }finally{await hashes.close();}
+  }
+
+  Future<int> _verifiedPrefix(File part,File journal,int total,SharedTransferControl control,SharedTransferProgress progress,
+      DownloadBandwidthGovernor limiter,void Function(String)? onWaiting) async{
     final data=await part.open();
     RandomAccessFile? hashes;
     try{
@@ -194,7 +272,7 @@ class OfflineSharedTransfer {
       final records=(await hashes.length())~/_digestBytes;
       var verified=0;
       for(var i=0;i<records&&verified<total;i++){
-        if(control.cancelled)throw const SharedTransferPaused();
+        await _waitForVerification(limiter,control,onWaiting);
         final n=min(_chunk,total-verified);
         if(length-verified<n)break;
         final bytes=await data.read(n);

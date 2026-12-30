@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:baka/app/navigation.dart';
 import 'package:baka/pages/download/shared_library_detail_page.dart';
 import 'package:baka/storage/shared_history.dart';
+import 'package:baka/storage/shared_resume_key.dart';
 import 'package:baka/instance.dart';
 import 'package:baka/services/device/android_device_profile.dart';
 import 'package:baka/services/device/android_profile_preferences.dart';
@@ -661,11 +662,14 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
       stage = host.SharedMediaStartStage.identity;
       identity = await AndroidSharedMediaTlsIdentity.generate();
       if (!current()) return;
+      final resumeKey = await SharedResumeKey.load();
+      if (!current()) return;
       pending = await host.SharedMediaServer.start(
         host: address,
         identity: identity,
         root: root,
         candidates: candidates,
+        resumeKey: resumeKey,
         isCurrent: current,
       );
       if (!current()) {
