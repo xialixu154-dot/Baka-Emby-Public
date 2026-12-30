@@ -1466,8 +1466,9 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
     _searchOpen = true;
     final scope = _provider.routeScope;
     var draft = _query;
+    String? selected;
     try {
-      final selected = await showModalBottomSheet<String>(
+      selected = await showModalBottomSheet<String>(
         context: context,
         isScrollControlled: true,
         useSafeArea: true,
@@ -1564,11 +1565,13 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
           ),
         ),
       );
-      if (mounted && selected != null && _provider.routeScope == scope)
-        await _submitSearch(selected);
     } finally {
+      // The modal is closed even if persisting search history is still
+      // pending. Never block an immediate subsequent search on disk I/O.
       _searchOpen = false;
     }
+    if (mounted && selected != null && _provider.routeScope == scope)
+      await _submitSearch(selected);
   }
 
   String _watchTime(int milliseconds) {
