@@ -7,6 +7,10 @@ import 'package:baka/services/shared_media/shared_media_server.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+// The widget binding installs a fake 400-only HttpClient globally. Restore
+// the standard Dart client only inside this explicit loopback TLS test zone.
+class _LoopbackOverrides extends HttpOverrides {}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   final messenger =
@@ -64,22 +68,26 @@ void main() {
     }
   }
 
-  Future<void> join(SharedMediaTlsIdentity identity) async {
-    final server = await OfflinePairingControlServer.start(
-      groupOwnerAddress: InternetAddress.loopbackIPv4,
-      identity: identity,
-      allowLoopbackForTesting: true,
-    );
-    addTearDown(server.stop);
-    final client = OfflinePairingControlClient(
-      server.invite,
-      allowLoopbackForTesting: true,
-    );
-    addTearDown(client.close);
-    final state = await client.call('join');
-    expect(state['code'], server.confirmationCode);
-    expect(() => identity.consume(), throwsStateError);
-  }
+  Future<void> join(SharedMediaTlsIdentity identity) =>
+      HttpOverrides.runWithHttpOverrides(() async {
+        final server = await OfflinePairingControlServer.start(
+          groupOwnerAddress: InternetAddress.loopbackIPv4,
+          identity: identity,
+          allowLoopbackForTesting: true,
+        );
+        final client = OfflinePairingControlClient(
+          server.invite,
+          allowLoopbackForTesting: true,
+        );
+        try {
+          final state = await client.call('join');
+          expect(state['code'], server.confirmationCode);
+          expect(() => identity.consume(), throwsStateError);
+        } finally {
+          client.close();
+          await server.stop();
+        }
+      }, _LoopbackOverrides());
 
   test(
     'real EC identity through dedicated channel binds and pairs once',
