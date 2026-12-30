@@ -870,9 +870,32 @@ class WebDavPosterLookup {
                   ? await _tmdbSeasonal(title, year, imdb, tmdb)
                   : null) ??
               await _tmdb(title, series, year, imdb, tmdb);
-        } catch (_) {
+        } catch (error) {
           _deferAttempt();
-          return null;
+          // Both identifiers were already verified by the caller. A TMDB
+          // transport failure must not block a lookup by that exact IMDb ID.
+          // A successful but conflicting TMDB response above still returns
+          // null, never falls through to a different title.
+          final status = error is DioException
+              ? error.response?.statusCode
+              : null;
+          final unavailable =
+              error is StateError ||
+              (error is DioException &&
+                  error.type != DioExceptionType.cancel &&
+                  (status == null ||
+                      status == 401 ||
+                      status == 429 ||
+                      status >= 500));
+          if (!unavailable || !canCinemeta || _closed) return null;
+          try {
+            final alternate = await _byId(imdb!, series, year);
+            if (alternate != null) note('Cinemeta', 'verifiedIdFallback');
+            return alternate;
+          } catch (_) {
+            _deferAttempt();
+            return null;
+          }
         }
       }
       if (canCinemeta)

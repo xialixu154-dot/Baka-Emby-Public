@@ -278,7 +278,91 @@ class _EmptyMetadataFixture extends FixtureAdapter {
   }
 }
 
+class SplitNetworkFixture extends FixtureAdapter {
+  SplitNetworkFixture({this.conflict = false});
+  final bool conflict;
+  @override
+  Future<ResponseBody> fetch(
+    RequestOptions options,
+    Stream<Uint8List>? stream,
+    Future<void>? cancel,
+  ) async {
+    if (options.uri.host == 'api.themoviedb.org') {
+      requests.add(options);
+      if (!conflict) {
+        throw DioException(
+          requestOptions: options,
+          type: DioExceptionType.connectionTimeout,
+        );
+      }
+      return ResponseBody.fromString(
+        jsonEncode({
+          'id': 157336,
+          'title': 'Interstellar',
+          'release_date': '2014-11-07',
+          'poster_path': '/fixture.jpg',
+          'external_ids': {'imdb_id': 'tt9999999'},
+        }),
+        200,
+        headers: {
+          Headers.contentTypeHeader: ['application/json'],
+        },
+      );
+    }
+    return super.fetch(options, stream, cancel);
+  }
+}
+
 void main() {
+  test(
+    'dual verified IDs recover via exact IMDb when TMDB times out',
+    () async {
+      final adapter = SplitNetworkFixture();
+      final lookup = WebDavPosterLookup(
+        client: Dio()..httpClientAdapter = adapter,
+        tmdbToken: 'fixture',
+      );
+      addTearDown(lookup.dispose);
+      final result = await lookup.lookupResult(
+        title: '星际穿越',
+        series: false,
+        year: '2014',
+        imdb: 'tt0816692',
+        tmdb: '157336',
+      );
+      expect(result.state, PosterLookupState.matched);
+      expect(result.match?.verifiedImdb, 'tt0816692');
+      expect(result.match?.verifiedTmdb, isNull);
+      expect(adapter.requests.map((r) => r.uri.host), [
+        'api.themoviedb.org',
+        'v3-cinemeta.strem.io',
+      ]);
+      expect(adapter.requests.last.uri.path, '/meta/movie/tt0816692.json');
+      expect(adapter.requests.last.headers['Authorization'], isNull);
+    },
+  );
+
+  test(
+    'reachable TMDB reports conflicting IDs: never substitute by title',
+    () async {
+      final adapter = SplitNetworkFixture(conflict: true);
+      final lookup = WebDavPosterLookup(
+        client: Dio()..httpClientAdapter = adapter,
+        tmdbToken: 'fixture',
+      );
+      addTearDown(lookup.dispose);
+      final result = await lookup.lookupResult(
+        title: '星际穿越',
+        series: false,
+        year: '2014',
+        imdb: 'tt0816692',
+        tmdb: '157336',
+      );
+      expect(result.match, isNull);
+      expect(adapter.requests.map((r) => r.uri.host), ['api.themoviedb.org']);
+    },
+  );
+
   test(
     'timeouts and provider cooldown are deferred, never a real no-match',
     () async {

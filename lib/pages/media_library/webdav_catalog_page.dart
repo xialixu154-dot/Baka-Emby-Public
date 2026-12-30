@@ -804,12 +804,17 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
           : 'local:' + _key + '|' + local;
       // Successful local sidecars survive reopen and DNS outages. Scope to
       // the authorized source; disk cache hashes the entire key.
-      if (localCacheKey != null && !_explicitRepair && _currentArt(epoch)) {
+      Uint8List? cachedLocal;
+      if (localCacheKey != null && _currentArt(epoch)) {
         final cached = await _disk?.read(localCacheKey);
         if (!_currentArt(epoch)) return null;
         if (cached != null) {
-          if (await _validImage(cached) && _currentArt(epoch)) return cached;
-          await _disk?.remove(localCacheKey);
+          if (await _validImage(cached) && _currentArt(epoch)) {
+            if (!_explicitRepair) return cached;
+            cachedLocal = cached;
+          } else {
+            await _disk?.remove(localCacheKey);
+          }
         }
       }
       if (local != null &&
@@ -844,6 +849,9 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
           _localArtworkRetryAfter.remove(_localArtworkRetryAfter.keys.first);
       }
       if (!_currentArt(epoch)) return null;
+      // Explicit retry must not discard a usable offline poster when the
+      // sidecar server or its redirect target cannot be reached.
+      if (cachedLocal != null) return cachedLocal;
       final key = _titleKey(t);
       var match = _readMatch(key);
       // Recover the previous version's exact-title Cinemeta metadata cache
@@ -882,8 +890,43 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
           return image;
         }
         // A slow/unreachable image CDN is not evidence of a wrong match.
-        // Keep the verified identity, retry the image without a title lookup.
-        if (!_explicitRepair) return null;
+        // Use the already verified IMDb ID for an independent poster only;
+        // never switch to an ambiguous title or discard a verified TMDB ID.
+        if (!_explicitRepair) {
+          final imdb = t.verifiedImdb ? t.imdb : match.verifiedImdb;
+          if (match.source != 'Cinemeta' &&
+              WebDavPosterLookup.validImdbId(imdb) &&
+              _onlinePosters &&
+              _currentArt(epoch)) {
+            final alternate = await lookup.lookup(
+              title: t.metadataTitle ?? t.title,
+              series: t.series,
+              year: t.year,
+              imdb: imdb,
+              onlyId: true,
+              visible: visible,
+              allowAi: false,
+              excludedSources: {match.source, 'TMDB', 'Bangumi'},
+            );
+            if (alternate != null &&
+                alternate.verifiedImdb == imdb &&
+                alternate.url != match.url) {
+              final bytes = await _remoteImage(alternate, lookup, epoch);
+              if (bytes != null && _currentArt(epoch)) {
+                _rememberVerified(t, alternate);
+                try {
+                  final encoded = jsonEncode(alternate.toJson());
+                  await _posterCache?.put(key, encoded);
+                  final enriched = _titleKey(t);
+                  if (enriched != key)
+                    await _posterCache?.put(enriched, encoded);
+                } catch (_) {}
+                return bytes;
+              }
+            }
+          }
+          return null;
+        }
         // Explicit repair may seek an alternative, but retains the old match
         // until a replacement is independently verified and usable.
       }
