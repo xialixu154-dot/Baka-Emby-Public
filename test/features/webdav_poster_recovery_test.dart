@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:baka/pages/media_library/webdav_catalog_page.dart';
 import 'package:baka/storage/storage_config.dart';
+import 'package:baka/storage/storage_provider.dart' show StorageProviderType;
 import 'package:baka/storage/webdav_catalog.dart';
 import 'package:baka/storage/webdav_poster_lookup.dart';
 import 'package:crypto/crypto.dart';
