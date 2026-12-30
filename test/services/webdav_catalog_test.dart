@@ -342,14 +342,14 @@ void main() {
         MediaFacetFilter(
           categories: {MediaCategory.animation},
           countries: {'JP'},
-        ).matches(series),
+        ).matches(series.filterFacets),
         true,
       );
       expect(
         MediaFacetFilter(
           categories: {MediaCategory.animation},
           countries: {'JP'},
-        ).matches(movie),
+        ).matches(movie.filterFacets),
         false,
       );
       expect(series.orderedEpisodes.map((e) => e.season), [1, 2]);
