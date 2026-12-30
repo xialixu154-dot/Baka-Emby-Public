@@ -84,6 +84,7 @@ class DownloadService {
 
   final _waiting = <DownloadTask>{};
   final _restartApproved = <String>{};
+  final _cancelling = <DownloadTask>{};
   _DownloadRun? _active;
 
   Future<void> init() =>
@@ -601,6 +602,7 @@ class DownloadService {
   void restartDownload(DownloadTask task) {
     if (_closed ||
         !tasks.contains(task) ||
+        _cancelling.contains(task) ||
         task.status != DownloadStatus.failed ||
         !(task.failure?.startsWith(downloadRestartRequiredPrefix) ?? false))
       return;
@@ -612,8 +614,9 @@ class DownloadService {
     if (_closed || (selected != null && !tasks.contains(selected))) return;
     final changed = <DownloadTask>[];
     for (final task in selected == null ? tasks : [selected]) {
-      if (task.status != DownloadStatus.paused &&
-          task.status != DownloadStatus.failed) {
+      if (_cancelling.contains(task) ||
+          (task.status != DownloadStatus.paused &&
+          task.status != DownloadStatus.failed)) {
         continue;
       }
       task.status = DownloadStatus.waiting;
@@ -640,7 +643,7 @@ class DownloadService {
     if (_closed) return null;
     final keys = <int>[];
     _items.removeWhere((task) {
-      if (!matches(task)) return false;
+      if (!matches(task) || (deleteFiles && _cancelling.contains(task))) return false;
       keys.add(_keys.remove(task.id)!);
       _waiting.remove(task);
       _restartApproved.remove(task.id);
@@ -722,6 +725,93 @@ class DownloadService {
       },
     );
     return operation;
+  }
+
+  /// Explicit cancellation discards only incomplete downloads, never finished
+  /// files. Freeze the whole selection before the active request can finish.
+  Future<({int deleted, int failed, int skipped})> cancelIncompleteTasks(
+    Iterable<DownloadTask> selected,
+  ) async {
+    final requested = selected.toSet();
+    final chosen = requested
+        .where(
+          (task) =>
+              !_closed &&
+              _items.contains(task) &&
+              task.status != DownloadStatus.completed &&
+              !_cancelling.contains(task),
+        )
+        .toSet();
+    var skipped = requested.length - chosen.length;
+    _cancelling.addAll(chosen);
+    final activeRun = _active;
+    final running = activeRun != null && chosen.contains(activeRun.task)
+        ? _running
+        : null;
+    try {
+      // Remove all queued selected tasks synchronously before cancelling the
+      // running request, so another selected task cannot start on completion.
+      for (final task in chosen) {
+        _waiting.remove(task);
+        _restartApproved.remove(task.id);
+        pause(task);
+      }
+      if (running != null) {
+        activeRun!.token.cancel();
+        await running;
+      }
+      // Wait for an interrupted writer to close BEFORE joining the file
+      // cleanup chain. The next download may itself wait for this chain.
+      final operation = (_fileCleanup ?? Future<void>.value()).then((_) async {
+        var deleted = 0, failed = 0;
+        for (final task in chosen) {
+          if (_closed ||
+              !_items.contains(task) ||
+              task.status == DownloadStatus.completed) {
+            skipped++;
+            continue;
+          }
+          final paths = _taskFileEntities(
+            task,
+          ).map((e) => _paths.normalize(e.absolute.path)).toList();
+          final shared = _items.any(
+            (other) =>
+                !identical(other, task) &&
+                (!chosen.contains(other) ||
+                    other.status == DownloadStatus.completed) &&
+                _taskFileEntities(other).any((e) {
+                  final path = _paths.normalize(e.absolute.path);
+                  return paths.any(
+                    (p) =>
+                        path == p ||
+                        _paths.isWithin(p, path) ||
+                        _paths.isWithin(path, p),
+                  );
+                }),
+          );
+          if (shared || !await _deleteTaskFiles(task)) {
+            failed++;
+            continue;
+          }
+          await _removeMatching(
+            (other) => identical(other, task),
+            deleteFiles: false,
+          );
+          deleted++;
+        }
+        await AppStorage.downloadTasksBox.flush();
+        return (deleted: deleted, failed: failed, skipped: skipped);
+      });
+      _fileCleanup = operation.then<void>(
+        (_) {},
+        onError: (Object error, StackTrace stack) {
+          Log.e('Download', '批量取消未完成', error, stack);
+        },
+      );
+      return await operation;
+    } finally {
+      _cancelling.removeAll(chosen);
+    }
   }
 
   List<FileSystemEntity> _taskFileEntities(DownloadTask task) {

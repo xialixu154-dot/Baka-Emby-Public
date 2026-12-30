@@ -46,6 +46,79 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test(
+    'cancel incomplete stops real active request, prevents queue restart, deletes partials and preserves completed media',
+    () async {
+      final root = await Directory.systemTemp.createTemp('baka-cancel-bulk-');
+      addTearDown(() => root.delete(recursive: true));
+      await Hive.openBox<dynamic>(
+        AppStorage.downloadTasksBoxName,
+        bytes: Uint8List(0),
+      );
+      addTearDown(Hive.close);
+      final service = DownloadService();
+      addTearDown(service.dispose);
+      await service.init();
+      final received = Completer<void>();
+      final requested = <String>[];
+      service.client.interceptors.add(
+        InterceptorsWrapper(
+          onRequest: (options, handler) async {
+            requested.add(options.uri.path);
+            if (!received.isCompleted) received.complete();
+            await options.cancelToken!.whenCancel;
+            handler.reject(
+              DioException(
+                requestOptions: options,
+                type: DioExceptionType.cancel,
+              ),
+            );
+          },
+        ),
+      );
+      Future<DownloadTask> row(String id, DownloadStatus status) async {
+        final file = await File('${root.path}/$id.mp4').writeAsBytes([1, 2, 3]);
+        return DownloadTask(
+          id: id,
+          title: id,
+          filename: '$id.mp4',
+          url: 'https://download.test/$id',
+          status: status,
+          filePath: file.path,
+          downloadValidator: '"fixture"',
+        );
+      }
+
+      final active = await row('active', DownloadStatus.waiting);
+      final queued = await row('queued', DownloadStatus.waiting);
+      final paused = await row('paused', DownloadStatus.paused);
+      final failed = await row('failed', DownloadStatus.failed);
+      final done = await row('done', DownloadStatus.completed);
+      service.addTasks([active, queued, paused, failed, done]);
+      await received.future.timeout(const Duration(seconds: 5));
+      expect(active.status, DownloadStatus.downloading);
+      expect(queued.status, DownloadStatus.waiting);
+      final cancel = service.cancelIncompleteTasks([
+        active,
+        queued,
+        paused,
+        failed,
+        done,
+      ]);
+      // Concurrent resume cannot resurrect a confirmed cancellation.
+      service.resume();
+      final result = await cancel.timeout(const Duration(seconds: 5));
+      expect(result, (deleted: 4, failed: 0, skipped: 1));
+      expect(requested, ['/active']);
+      for (final task in [active, queued, paused, failed]) {
+        expect(await File(task.filePath!).exists(), isFalse);
+      }
+      expect(await File(done.filePath!).readAsBytes(), [1, 2, 3]);
+      expect(service.tasks.map((t) => t.id), ['done']);
+      expect(AppStorage.downloadTasksBox.values.map((r) => r['id']), ['done']);
+    },
+  );
+
+  test(
     'bulk deletion removes only confirmed completed files and preserves failed and unselected records',
     () async {
       final root = await Directory.systemTemp.createTemp('baka-bulk-delete-');

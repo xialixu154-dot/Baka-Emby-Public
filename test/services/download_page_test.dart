@@ -50,6 +50,29 @@ class _FakeDownloadService extends DownloadService {
     return (deleted: ids.length, failed: 0);
   }
 
+  final cancelled = <Set<String>>[];
+  @override
+  Future<({int deleted, int failed, int skipped})> cancelIncompleteTasks(
+    Iterable<DownloadTask> selected,
+  ) async {
+    final requested = selected.toSet();
+    final ids = rows.value
+        .where(
+          (task) =>
+              requested.contains(task) &&
+              task.status != DownloadStatus.completed,
+        )
+        .map((t) => t.id)
+        .toSet();
+    cancelled.add(ids);
+    rows.value = rows.value.where((t) => !ids.contains(t.id)).toList();
+    return (
+      deleted: ids.length,
+      failed: 0,
+      skipped: requested.length - ids.length,
+    );
+  }
+
   @override
   void restartDownload(DownloadTask task) => restarts++;
 
@@ -79,6 +102,74 @@ DownloadTask _row(
 );
 
 void main() {
+  testWidgets(
+    'unfinished downloads have visible cancel all and selected cancellation, completed files protected',
+    (tester) async {
+      final service = _FakeDownloadService();
+      downloads = service;
+      final running = _row(
+        'running',
+        'a',
+        '下载中',
+        status: DownloadStatus.downloading,
+      );
+      running.progress.value = (bytes: 1, total: 10, fraction: 0.1);
+      final queued = _row('queued', 'b', '等待中', status: DownloadStatus.waiting);
+      final paused = _row('paused', 'c', '已暂停', status: DownloadStatus.paused);
+      final failed = _row('failed', 'd', '失败', status: DownloadStatus.failed);
+      final done = _row('done', 'e', '已下载影片');
+      service.rows.value = [running, queued, paused, failed, done];
+      tester.view.physicalSize = const Size(320, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(const MaterialApp(home: DownloadManagerPage()));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('全部取消'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('将停止 4 项未完成的下载'), findsOneWidget);
+      await tester.tap(find.text('返回'));
+      await tester.pumpAndSettle();
+      expect(service.cancelled, isEmpty);
+      await tester.tap(find.text('批量管理'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('select-done')), findsNothing);
+      await tester.tap(find.text('全选任务'));
+      await tester.pumpAndSettle();
+      expect(find.text('已选 4 项 · 不删除原片'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('select-paused')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('取消所选下载'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('将停止 3 项未完成的下载'), findsOneWidget);
+      running.status = DownloadStatus.completed;
+      service.rows.value = [
+        ...service.rows.value,
+        _row('new', 'f', '新任务', status: DownloadStatus.waiting),
+      ];
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确认取消下载'));
+      await tester.pumpAndSettle();
+      expect(service.cancelled.single, {'queued', 'failed'});
+      expect(service.rows.value.map((t) => t.id).toSet(), {
+        'running',
+        'paused',
+        'done',
+        'new',
+      });
+      await tester.tap(find.text('全部取消'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('将停止 2 项未完成的下载'), findsOneWidget);
+      await tester.tap(find.text('确认取消下载'));
+      await tester.pumpAndSettle();
+      expect(service.cancelled.last, {'paused', 'new'});
+      expect(service.rows.value.map((t) => t.id).toSet(), {'running', 'done'});
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox());
+      await service.dispose();
+    },
+  );
+
   testWidgets(
     'completed bulk deletion select all, clear, cancellation and exact confirmation',
     (tester) async {

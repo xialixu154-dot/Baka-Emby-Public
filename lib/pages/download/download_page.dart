@@ -183,6 +183,78 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
     );
   }
 
+  void _enterTaskSelection() => setState(() {
+    _selecting = true;
+    _deletingCompleted = false;
+    _selectedTasks.clear();
+  });
+
+  Future<void> _cancelIncompleteSelection({bool all = false}) async {
+    if (_deleting) return;
+    final chosen = _service.tasks
+        .where(
+          (task) =>
+              task.status != DownloadStatus.completed &&
+              (all || _selectedTasks.contains(task.id)),
+        )
+        .toSet();
+    if (chosen.isEmpty) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('取消下载任务？'),
+        content: Text(
+          '将停止 ${chosen.length} 项未完成的下载并删除已下载部分，'
+          '无法续传。已经下载完成的影片不会被删除。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('返回'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: Text(
+              '确认取消下载',
+              style: TextStyle(
+                color: Theme.of(dialogContext).colorScheme.error,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true || _deleting) return;
+    setState(() => _deleting = true);
+    try {
+      final result = await _service.cancelIncompleteTasks(chosen);
+      if (!mounted) return;
+      _selectedTasks.retainAll(
+        _service.tasks
+            .where((t) => t.status != DownloadStatus.completed)
+            .map((t) => t.id)
+            .toSet(),
+      );
+      if (result.failed == 0) _exitSelection();
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            '已取消 ${result.deleted} 项下载' +
+                (result.skipped > 0 ? ' · ${result.skipped} 项已完成或变化，未删除' : '') +
+                (result.failed > 0 ? ' · ${result.failed} 项缓存未清理，请重试' : ''),
+          ),
+        ),
+      );
+    } catch (_) {
+      if (mounted)
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('部分任务取消或保存失败，请检查剩余任务')));
+    } finally {
+      if (mounted) setState(() => _deleting = false);
+    }
+  }
+
   Widget _selectionControls(List<DownloadTask> tasks) {
     final active = tasks
         .where((t) => t.status != DownloadStatus.completed)
@@ -198,7 +270,7 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
             spacing: 8,
             children: [
               TextButton(
-                onPressed: active.isEmpty
+                onPressed: _deleting || active.isEmpty
                     ? null
                     : () => setState(
                         () => _selectedTasks.addAll(active.map((t) => t.id)),
@@ -206,18 +278,31 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
                 child: const Text('全选任务'),
               ),
               TextButton(
-                onPressed: count == 0
+                onPressed: _deleting || count == 0
                     ? null
                     : () => setState(_selectedTasks.clear),
                 child: const Text('清空选择'),
               ),
               OutlinedButton(
-                onPressed: count == 0 ? null : () => _applySelection(false),
+                onPressed: _deleting || count == 0
+                    ? null
+                    : () => _applySelection(false),
                 child: const Text('暂停所选'),
               ),
               OutlinedButton(
-                onPressed: count == 0 ? null : () => _applySelection(true),
+                onPressed: _deleting || count == 0
+                    ? null
+                    : () => _applySelection(true),
                 child: const Text('继续所选'),
+              ),
+              OutlinedButton(
+                onPressed: _deleting || count == 0
+                    ? null
+                    : () => _cancelIncompleteSelection(),
+                child: Text(
+                  _deleting ? '正在取消…' : '取消所选下载',
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
               ),
             ],
           ),
@@ -291,14 +376,19 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
               ),
               child: const Text('补帧'),
             ),
-          if (!_selecting && !_loading && !_loadFailed && !_showFrameResults)
+          if (!_selecting &&
+              !_deleting &&
+              !_loading &&
+              !_loadFailed &&
+              !_showFrameResults)
             PopupMenuButton<String>(
               onSelected: (val) {
                 if (val == 'select_tasks') {
-                  setState(() {
-                    _selecting = true;
-                    _deletingCompleted = false;
-                  });
+                  _enterTaskSelection();
+                  return;
+                }
+                if (val == 'cancel_all') {
+                  _cancelIncompleteSelection(all: true);
                   return;
                 }
                 if (val == 'delete_completed') {
@@ -316,6 +406,7 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
               },
               itemBuilder: (context) => const [
                 PopupMenuItem(value: 'select_tasks', child: Text('选择任务')),
+                PopupMenuItem(value: 'cancel_all', child: Text('全部取消下载')),
                 PopupMenuItem(
                   value: 'delete_completed',
                   child: Text('批量删除已下载'),
@@ -500,7 +591,26 @@ class _DownloadManagerPageState extends State<DownloadManagerPage> {
             slivers: [
               if (active.isNotEmpty) ...[
                 SliverToBoxAdapter(
-                  child: _sectionTitle(theme, '下载中 · ${active.length}'),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: _sectionTitle(theme, '下载中 · ${active.length}'),
+                      ),
+                      TextButton(
+                        onPressed: _deleting ? null : _enterTaskSelection,
+                        child: const Text('批量管理'),
+                      ),
+                      TextButton(
+                        onPressed: _deleting
+                            ? null
+                            : () => _cancelIncompleteSelection(all: true),
+                        child: Text(
+                          '全部取消',
+                          style: TextStyle(color: theme.colorScheme.error),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
                 SliverList.builder(
                   itemCount: active.length,
