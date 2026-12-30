@@ -19,6 +19,8 @@ class WebDavCatalogStore {
   static const _maxBytes = 128 * 1024 * 1024;
   int? _active;
   int _generation = 0;
+  int _largestKnownCount = 0;
+  final _unreadableSlots = <int>{};
   String get sessionKey => '${documents.absolute.path}/$scope';
   Directory get _dir => Directory('${documents.path}/baka_webdav_catalog_v3');
   File _slot(int n) => File('${_dir.path}/$scope.$n.json.gz');
@@ -31,60 +33,98 @@ class WebDavCatalogStore {
     // gzip payload; no sidecar can disagree after a crash.
     _active = null;
     _generation = 0;
-    final slots = <(int, DateTime, int?)>[];
+    _largestKnownCount = 0;
+    _unreadableSlots.clear();
+    final slots = <(int, DateTime, int?, int?)>[];
     for (var i = 0; i < 2; i++) {
       final f = _slot(i);
       if (await f.exists()) {
-        final generation = await _readGeneration(f);
-        if (generation != null && generation > _generation) {
-          _generation = generation;
+        final header = await _readHeader(f);
+        if (header.$1 != null && header.$1! > _generation) {
+          _generation = header.$1!;
         }
-        slots.add((i, await f.lastModified(), generation));
+        slots.add((i, await f.lastModified(), header.$1, header.$2));
       }
     }
     slots.sort((a, b) {
-      if (a.$3 != null && b.$3 != null) {
-        return b.$3!.compareTo(a.$3!);
-      }
-      // Unmarked snapshots written by previous releases remain readable.
-      // In a mixed pair a strictly newer mtime can indicate a downgrade
-      // wrote a legacy-format snapshot; on a tie prefer the marked one.
+      if (a.$3 != null && b.$3 != null) return b.$3!.compareTo(a.$3!);
       final timestamp = b.$2.compareTo(a.$2);
       if (timestamp != 0) return timestamp;
       return (b.$3 ?? -1).compareTo(a.$3 ?? -1);
     });
-    // Previously saved unmarked files have no ordering information when
-    // their mtimes are equal. In that ambiguous case only, prefer the intact
-    // index with more videos so a smaller snapshot cannot hide it. If counts
-    // also match the old slot order is deterministic, but exact chronology
-    // cannot be reconstructed. New marked snapshots never need this heuristic.
-    final legacyTie =
-        slots.length == 2 &&
-        slots.every((slot) => slot.$3 == null) &&
-        slots[0].$2 == slots[1].$2;
-    WebDavCatalog? legacyCandidate;
-    int? legacyCandidateSlot;
+    // Catalog scanning is append-only. A newer but shorter intact snapshot
+    // cannot safely supersede a larger snapshot of the same source. Counted
+    // snapshots avoid decoding the older slot in the ordinary case.
+    WebDavCatalog? candidate;
+    int? candidateSlot;
     for (final slot in slots) {
+      if (candidate != null &&
+          slot.$4 != null &&
+          slot.$4! <= candidate.fileCount)
+        continue;
       try {
         final data = await _inflate(_slot(slot.$1));
         final catalog = await WebDavCatalog.restoreJson(root, data);
-        if (legacyTie) {
-          if (legacyCandidate == null ||
-              catalog.fileCount > legacyCandidate.fileCount) {
-            legacyCandidate = catalog;
-            legacyCandidateSlot = slot.$1;
-          }
-          continue;
+        if (slot.$4 != null && catalog.fileCount != slot.$4) {
+          throw const FormatException('Catalog video count changed on restore');
         }
-        _active = slot.$1;
-        return CatalogLoadResult(catalog, await online(), false);
+        if (candidate == null || catalog.fileCount > candidate.fileCount) {
+          candidate = catalog;
+          candidateSlot = slot.$1;
+        }
       } catch (_) {
-        // Try the previous, separately written, non-destructive checkpoint.
+        // Preserve an unreadable slot before ever replacing it.
+        _unreadableSlots.add(slot.$1);
       }
     }
-    if (legacyCandidate != null) {
-      _active = legacyCandidateSlot;
-      return CatalogLoadResult(legacyCandidate, await online(), false);
+    // Previous failed-recovery attempts deliberately retained unreadable
+    // snapshots. If one is now readable and contains more authorized media,
+    // recover it without deleting the archived original.
+    try {
+      if (await _dir.exists()) {
+        final archived = <(File, DateTime)>[];
+        await for (final entry in _dir.list(followLinks: false)) {
+          if (entry is! File ||
+              !RegExp(
+                '^${scope}\\.[01]\\.json\\.gz\\.unreadable\\.[0-9]+\$',
+              ).hasMatch(entry.uri.pathSegments.last))
+            continue;
+          archived.add((entry, await entry.lastModified()));
+        }
+        archived.sort((a, b) => b.$2.compareTo(a.$2));
+        for (final archive in archived.take(4)) {
+          try {
+            final header = await _readHeader(archive.$1);
+            if (candidate != null &&
+                header.$2 != null &&
+                header.$2! <= candidate.fileCount)
+              continue;
+            final catalog = await WebDavCatalog.restoreJson(
+              root,
+              await _inflate(archive.$1),
+            );
+            if (header.$2 != null && catalog.fileCount != header.$2) continue;
+            if (candidate == null || catalog.fileCount > candidate.fileCount) {
+              candidate = catalog;
+              candidateSlot = null;
+              if (header.$1 != null && header.$1! > _generation)
+                _generation = header.$1!;
+            }
+          } catch (_) {
+            // Archives are never modified here.
+          }
+        }
+      }
+    } catch (_) {
+      // An optional archive listing must not hide a valid active slot.
+    }
+    if (candidate != null) {
+      _active = candidateSlot;
+      _largestKnownCount = candidate.fileCount;
+      final recovered =
+          candidateSlot == null ||
+          (slots.isNotEmpty && candidateSlot != slots.first.$1);
+      return CatalogLoadResult(candidate, await online(), recovered);
     }
     bool damaged = slots.isNotEmpty;
     bool sawLegacyKey = false;
@@ -119,6 +159,7 @@ class WebDavCatalogStore {
                 } catch (_) {}
               }
             }
+            _largestKnownCount = catalog.fileCount;
             return CatalogLoadResult(catalog, await online(), true);
           } catch (_) {
             damaged = true;
@@ -165,11 +206,23 @@ class WebDavCatalogStore {
     }
     _active = null;
     _generation = 0;
+    _largestKnownCount = 0;
+    _unreadableSlots.clear();
   }
 
-  Future<void> save(WebDavCatalog catalog) async {
+  Future<int> save(WebDavCatalog catalog) async {
     // Do not replace either known-good slot until a new file has been
     // fully written and flushed. No append-log growth and no Hive writes.
+    // Even a newly constructed writer must not overwrite a prior catalog.
+    if (_generation == 0 &&
+        _active == null &&
+        (await _slot(0).exists() || await _slot(1).exists())) {
+      await load(catalog.root);
+    }
+    final count = catalog.fileCount;
+    if (count < _largestKnownCount) {
+      throw const CatalogRecoveryException();
+    }
     final data = await catalog.encodeJson();
     final generation = _generation + 1;
     // encodeJson produces an object. Insert the storage-only field before
@@ -186,14 +239,30 @@ class WebDavCatalogStore {
     final temp = File('${target.path}.tmp');
     final sink = temp.openWrite();
     try {
-      await sink.addStream(
-        gzip.encoder.bind(utf8.encoder.bind(_snapshotChunks(data, generation))),
-      );
+      var uncompressedBytes = 0;
+      final encoded = utf8.encoder
+          .bind(_snapshotChunks(data, generation, count))
+          .map((chunk) {
+            uncompressedBytes += chunk.length;
+            // Never announce a successful checkpoint that the reader rejects.
+            if (uncompressedBytes > _maxBytes) {
+              throw const FormatException('Index exceeds limit');
+            }
+            return chunk;
+          });
+      await sink.addStream(gzip.encoder.bind(encoded));
       await sink.flush();
       await sink.close();
+      if (_unreadableSlots.contains(next) && await target.exists()) {
+        final stamp = DateTime.now().microsecondsSinceEpoch;
+        await target.copy('${target.path}.unreadable.$stamp');
+      }
       await temp.rename(target.path);
+      _unreadableSlots.remove(next);
       _active = next;
       _generation = generation;
+      _largestKnownCount = count;
+      return count;
     } catch (_) {
       try {
         await sink.close();
@@ -205,8 +274,12 @@ class WebDavCatalogStore {
     }
   }
 
-  static Stream<String> _snapshotChunks(String text, int generation) async* {
-    yield '{"_storageGeneration":$generation,';
+  static Stream<String> _snapshotChunks(
+    String text,
+    int generation,
+    int count,
+  ) async* {
+    yield '{"_storageGeneration":$generation,"_storageVideoCount":$count,';
     const n = 64 * 1024;
     for (var offset = 1; offset < text.length;) {
       var end = (offset + n).clamp(0, text.length);
@@ -224,20 +297,23 @@ class WebDavCatalogStore {
   // Read only the short ASCII prefix. Full gzip integrity and catalog
   // validation still happen in load; a damaged header just falls back to
   // the legacy timestamp ordering and then the other slot.
-  static Future<int?> _readGeneration(File file) async {
+  static Future<(int?, int?)> _readHeader(File file) async {
     try {
-      const limit = 96;
+      const limit = 128;
       final prefix = <int>[];
       await for (final chunk in gzip.decoder.bind(file.openRead())) {
         prefix.addAll(chunk.take(limit - prefix.length));
         if (prefix.length >= limit) break;
       }
       final match = RegExp(
-        r'^\{"_storageGeneration":([1-9][0-9]{0,15}),',
+        r'^\{"_storageGeneration":([1-9][0-9]{0,15}),(?:"_storageVideoCount":([0-9]{1,10}),)?',
       ).firstMatch(String.fromCharCodes(prefix));
-      return match == null ? null : int.tryParse(match.group(1)!);
+      return (
+        int.tryParse(match?.group(1) ?? ''),
+        int.tryParse(match?.group(2) ?? ''),
+      );
     } catch (_) {
-      return null;
+      return (null, null);
     }
   }
 

@@ -29,6 +29,111 @@ WebDavCatalog sample(int count) {
 
 void main() {
   test(
+    'same-source older 127782 video checkpoint survives newer 20003 checkpoint',
+    () async {
+      final dir = await Directory.systemTemp.createTemp('baka-highwater');
+      addTearDown(() => dir.delete(recursive: true));
+      final folder = Directory('${dir.path}/baka_webdav_catalog_v3');
+      await folder.create();
+      final large = sample(127782)..pending.clear();
+      final small = sample(20003);
+      Future<void> write(
+        int slot,
+        int generation,
+        WebDavCatalog catalog,
+      ) async {
+        final text = await catalog.encodeJson();
+        await File('${folder.path}/$scope.$slot.json.gz').writeAsBytes(
+          gzip.encode(
+            utf8.encode(
+              '{"_storageGeneration":$generation,${text.substring(1)}',
+            ),
+          ),
+        );
+      }
+
+      await write(0, 7, large);
+      await write(1, 8, small);
+      final store = WebDavCatalogStore(dir, scope);
+      final restored = (await store.load(root)).catalog;
+      expect(restored.fileCount, 127782);
+      expect(restored.complete, isTrue);
+      await expectLater(
+        store.save(small),
+        throwsA(isA<CatalogRecoveryException>()),
+      );
+      await expectLater(
+        WebDavCatalogStore(dir, scope).save(small),
+        throwsA(isA<CatalogRecoveryException>()),
+      );
+      expect(await store.save(restored), 127782);
+      final fresh = (await WebDavCatalogStore(dir, scope).load(root)).catalog;
+      expect(fresh.fileCount, 127782);
+      expect(fresh.complete, isTrue);
+    },
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  test(
+    'two hundred thousand files retain count and completed cursor on reopen',
+    () async {
+      final dir = await Directory.systemTemp.createTemp('baka-200k');
+      addTearDown(() => dir.delete(recursive: true));
+      final store = WebDavCatalogStore(dir, scope);
+      expect(await store.save(sample(200000)..pending.clear()), 200000);
+      final restored = (await WebDavCatalogStore(
+        dir,
+        scope,
+      ).load(root)).catalog;
+      expect(restored.fileCount, 200000);
+      expect(restored.complete, isTrue);
+    },
+    timeout: const Timeout(Duration(minutes: 3)),
+  );
+
+  test(
+    'recover larger valid archived snapshot without changing original',
+    () async {
+      final dir = await Directory.systemTemp.createTemp('baka-archive');
+      addTearDown(() => dir.delete(recursive: true));
+      final store = WebDavCatalogStore(dir, scope);
+      await store.save(sample(2));
+      final file = File(
+        '${dir.path}/baka_webdav_catalog_v3/$scope.1.json.gz.unreadable.1234',
+      );
+      final older = sample(10)..pending.clear();
+      final bytes = gzip.encode(utf8.encode(await older.encodeJson()));
+      await file.writeAsBytes(bytes);
+      final reopened = WebDavCatalogStore(dir, scope);
+      final recovered = (await reopened.load(root)).catalog;
+      expect(recovered.fileCount, 10);
+      expect(recovered.complete, isTrue);
+      await reopened.save(recovered);
+      expect(await file.readAsBytes(), bytes);
+    },
+  );
+
+  test('unreadable slot is preserved before replacement', () async {
+    final dir = await Directory.systemTemp.createTemp('baka-corrupt-slot');
+    addTearDown(() => dir.delete(recursive: true));
+    final store = WebDavCatalogStore(dir, scope);
+    await store.save(sample(4));
+    await store.save(sample(5));
+    final bad = File('${dir.path}/baka_webdav_catalog_v3/$scope.1.json.gz');
+    final original = utf8.encode('unreadable checkpoint');
+    await bad.writeAsBytes(original);
+    final reopened = WebDavCatalogStore(dir, scope);
+    expect((await reopened.load(root)).catalog.fileCount, 4);
+    await reopened.save(sample(6));
+    final backups = await bad.parent
+        .list()
+        .where((entry) => entry.path.startsWith('${bad.path}.unreadable.'))
+        .toList();
+    expect(backups, hasLength(1));
+    expect(await (backups.single as File).readAsBytes(), original);
+  });
+
+  test(
     'read previous valid Hive generation without changing old data, recover backup after corrupted newest snapshot',
     () async {
       final dir = await Directory.systemTemp.createTemp('baka-index-recovery-');

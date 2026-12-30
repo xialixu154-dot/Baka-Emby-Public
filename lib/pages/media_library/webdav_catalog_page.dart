@@ -63,6 +63,7 @@ class _CatalogSession {
   WebDavCatalogStore? store;
   Future<void> saving = Future.value();
   Future<void>? scanFlight;
+  Future<CatalogLoadResult>? loadFlight;
   int users = 0, writes = 0;
   bool online = true;
 }
@@ -89,7 +90,10 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
     for (final key in _sessions.keys.toList()) {
       if (_sessions.length <= 2) break;
       final s = _sessions[key]!;
-      if (s.users == 0 && s.writes == 0 && s.scanFlight == null) {
+      if (s.users == 0 &&
+          s.writes == 0 &&
+          s.scanFlight == null &&
+          s.loadFlight == null) {
         _sessions.remove(key);
       }
     }
@@ -305,7 +309,16 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
         _catalog = existing;
         _onlinePosters = session.online;
       } else {
-        final result = await session.store!.load(_provider.rootPath);
+        final flight = session.loadFlight ??= session.store!.load(
+          _provider.rootPath,
+        );
+        late final CatalogLoadResult result;
+        try {
+          result = await flight;
+        } finally {
+          if (identical(session.loadFlight, flight)) session.loadFlight = null;
+        }
+        if (!mounted || _closed) return;
         _catalog = session.catalog ?? result.catalog;
         session.catalog ??= _catalog;
         _catalog = session.catalog!;
@@ -336,10 +349,21 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
       _metadataOptions = await WebDavMetadataOptions.load();
     } catch (_) {}
     try {
-      final dir = await getTemporaryDirectory();
+      final dir =
+          widget.catalogDirectoryOverride ??
+          await getApplicationDocumentsDirectory();
+      Directory? legacy;
+      try {
+        final temporary = await getTemporaryDirectory();
+        legacy = Directory('${temporary.path}/baka_webdav_posters_v1');
+      } catch (_) {}
       _disk = WebDavPosterDiskCache(
-        Directory('${dir.path}/baka_webdav_posters_v1'),
+        Directory('${dir.path}/baka_webdav_posters_v2'),
+        legacyDirectory: legacy,
+        byteLimit: null,
+        fileLimit: null,
       );
+      unawaited(_disk!.migrateLegacy());
     } catch (_) {}
     if (!mounted) return;
     _configureLookup();
@@ -419,16 +443,12 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
     session.writes++;
     return session.saving = session.saving.then((_) async {
       try {
-        await store.save(catalog);
+        final savedCount = await store.save(catalog);
         try {
           await store.setOnline(session.online);
         } catch (_) {}
         _saved = DateTime.now();
-        WebDavDiagnostics.recordIndex(
-          'save',
-          'complete',
-          videos: catalog.fileCount,
-        );
+        WebDavDiagnostics.recordIndex('save', 'complete', videos: savedCount);
       } catch (error) {
         WebDavDiagnostics.recordIndex(
           'save',
@@ -2061,9 +2081,11 @@ class WebDavCatalogPageState extends State<WebDavCatalogPage>
                             Flexible(
                               flex: 3,
                               child: Text(
-                                _facetFilter.active
-                                    ? '${cards.length} 部影视'
-                                    : '${_catalog.titles.length} 部影视',
+                                _facetFilter.active ||
+                                        _filter != 0 ||
+                                        _query.trim().isNotEmpty
+                                    ? '${cards.length} 部（筛选）'
+                                    : '${_catalog.titles.length} 部作品',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 textAlign: TextAlign.end,

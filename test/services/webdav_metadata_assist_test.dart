@@ -186,6 +186,39 @@ DeepSeekMetadataAssist helper(
 
 void main() {
   test(
+    'durable posters survive 512 threshold and legacy temp cache removal',
+    () async {
+      final dir = await Directory.systemTemp.createTemp('durable-art');
+      addTearDown(() => dir.delete(recursive: true));
+      final oldDir = Directory('${dir.path}/temp');
+      final newDir = Directory('${dir.path}/documents');
+      await WebDavPosterDiskCache(
+        oldDir,
+      ).write('original', Uint8List.fromList([1, 2, 3]));
+      final disk = WebDavPosterDiskCache(
+        newDir,
+        legacyDirectory: oldDir,
+        byteLimit: null,
+        fileLimit: null,
+      );
+      await disk.migrateLegacy();
+      for (var i = 0; i < 520; i++) {
+        await disk.write('art-$i', Uint8List.fromList([4, 5, 6]));
+      }
+      await oldDir.delete(recursive: true);
+      final reopened = WebDavPosterDiskCache(
+        newDir,
+        byteLimit: null,
+        fileLimit: null,
+      );
+      expect(await reopened.read('original'), [1, 2, 3]);
+      expect(await reopened.read('art-0'), [4, 5, 6]);
+      expect(await reopened.read('art-519'), [4, 5, 6]);
+      expect(await newDir.list().length, 521);
+    },
+  );
+
+  test(
     'TMDB alternative title is independently verified on details endpoint',
     () async {
       final f = MetadataFixture()

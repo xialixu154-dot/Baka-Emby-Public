@@ -240,6 +240,17 @@ void main() {
         expect(find.text('自动联网匹配海报'), findsNothing);
         expect(find.text('测试海报服务'), findsNothing);
         expect(find.text('重试海报'), findsNothing);
+        final scanStatus = find.textContaining('1 个视频');
+        expect(scanStatus, findsOneWidget);
+        await tester.tap(find.text('剧集'));
+        await tester.pump();
+        expect(find.byKey(const ValueKey('fixture-movie')), findsNothing);
+        expect(scanStatus, findsOneWidget);
+        await tester.tap(find.text('全部'));
+        await tester.pump();
+        expect(find.byKey(const ValueKey('fixture-movie')), findsOneWidget);
+        expect(scanStatus, findsOneWidget);
+        expect(provider.directoryReads, 0);
         await tester.tap(find.byKey(const ValueKey('webdav-scan-details')));
         await tester.pumpAndSettle();
         expect(find.text('扫描详情'), findsOneWidget);
