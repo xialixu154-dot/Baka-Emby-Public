@@ -59,7 +59,7 @@ class PlaybackProgress {
     // Either repository write can commit before the other fails.
     _lastSave = null;
     if (request.source == '_shared') {
-      // Use only the local, session-scoped hashed identity. The loopback
+      // Use only the local, authenticated revision/session hashed identity. The loopback
       // capability URL is never written or passed to ordinary history.
       await const SharedHistoryStore().record(
         request,

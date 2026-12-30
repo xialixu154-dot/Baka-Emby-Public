@@ -10,6 +10,7 @@ import 'package:baka/services/device/android_device_profile.dart';
 import 'package:baka/services/device/android_profile_preferences.dart';
 import 'package:baka/services/download/download_manager.dart';
 import 'package:baka/services/offline_share/offline_p2p.dart';
+import 'package:baka/services/offline_share/offline_share_diagnostics.dart';
 import 'package:baka/services/offline_share/offline_control_route.dart';
 import 'package:baka/services/offline_share/offline_pairing_control.dart';
 import 'package:baka/services/offline_share/offline_pairing_roles.dart';
@@ -20,6 +21,7 @@ import 'package:baka/services/shared_media/shared_media_downloads.dart';
 import 'package:baka/services/shared_media/shared_media_server.dart' as host;
 import 'package:baka/sharing/shared_library_client.dart' as guest;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -90,9 +92,11 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
   guest.SharedLibraryItem? _historyItem(String identity) {
     final client = _client;
     if (client == null) return null;
-    return _items
+    final matches = _items
         .where((i) => guest.sharedHistoryIdentity(client, i) == identity)
-        .firstOrNull;
+        .take(2)
+        .toList();
+    return matches.length == 1 ? matches.single : null;
   }
 
   SharedWatchRecord? _watchFor(guest.SharedLibraryItem item) {
@@ -192,7 +196,7 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
                                   if (row.episode.isNotEmpty) row.episode,
                                   if (row.positionMs > 0)
                                     '已看 ${row.positionMs ~/ 60000} 分钟',
-                                  if (!available) '旧连接 · 仅历史记录',
+                                  if (!available) '当前共享源不可用 · 仅历史记录',
                                 ].join(' · '),
                               ),
                               onTap: available
@@ -247,6 +251,26 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
     }
   }
 
+  final _diagnostics = OfflineShareDiagnostics();
+  Future<void> _copySharingDiagnostics() async {
+    try {
+      await Clipboard.setData(
+        ClipboardData(
+          text: 'Baka ${Instances.appVersion}\n' + _diagnostics.report(),
+        ),
+      );
+      if (mounted)
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('共享诊断已复制')));
+    } catch (_) {
+      if (mounted)
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('无法复制共享诊断，请重试')));
+    }
+  }
+
   String? _error;
   bool _busy = false, _starting = false, _playing = false, _leaving = false;
   int _generation = 0;
@@ -276,6 +300,7 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
   @override
   void initState() {
     super.initState();
+    _diagnostics.state(_state);
     _sub = _p2p.states.listen(_stateChanged);
     unawaited(_refresh());
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -297,6 +322,7 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
 
   void _stateChanged(OfflineP2pState next) {
     if (!mounted || _leaving) return;
+    _diagnostics.state(next);
     final stopReception = next.receiveStopRevision > _state.receiveStopRevision;
     setState(() {
       _state = next;
@@ -439,6 +465,7 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
     if (_starting || _controlServer != null || _leaving) return;
     final addr = _state.groupOwnerAddress;
     if (addr == null || !_state.hostReady) return;
+    _diagnostics.event(ShareDiagnosticEvent.controlStart);
     setState(() {
       _starting = true;
       _error = null;
@@ -470,6 +497,7 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
         return;
       }
       setState(() => _controlServer = server);
+      _diagnostics.event(ShareDiagnosticEvent.controlReady);
       unawaited(
         _p2p.advertisePairing(server.invite.fingerprint.substring(0, 32)),
       );
@@ -480,6 +508,10 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
         final failure = error is host.SharedMediaStartException
             ? error
             : host.SharedMediaStartException(stage);
+        _diagnostics.event(
+          ShareDiagnosticEvent.controlFailure,
+          stage: failure.stage,
+        );
         setState(() => _error = failure.message);
       }
     } finally {
@@ -490,7 +522,12 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
 
   Future<void> _joinControl(OfflineControlRoute route) async {
     if (_authenticating || _controlClient != null || _leaving) return;
+    _diagnostics.event(ShareDiagnosticEvent.joinStart);
     if (!route.acceptsConnectedGroup(_state)) {
+      _diagnostics.event(
+        ShareDiagnosticEvent.joinFailure,
+        fault: guest.SharedLibraryFault.identity,
+      );
       setState(() => _error = '已连接的手机与扫码信息不一致，请重新配对');
       _autoAttempted = true;
       await _p2p.disconnect();
@@ -518,10 +555,12 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
         _controlClient = client;
         _roleStatus = status;
       });
+      _diagnostics.event(ShareDiagnosticEvent.joinReady);
       _startRolePolling();
     } catch (_) {
       client.close();
       if (mounted && !_leaving && generation == _generation) {
+        _diagnostics.event(ShareDiagnosticEvent.joinFailure);
         setState(() => _error = '安全配对失败，请重新扫码');
         await _p2p.disconnect();
       }
@@ -591,6 +630,10 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
           if (_providerAddressWait!.elapsed < const Duration(seconds: 12))
             return;
           _mediaAttempted = true;
+          _diagnostics.event(
+            ShareDiagnosticEvent.mediaFailure,
+            stage: host.SharedMediaStartStage.address,
+          );
           if (mounted) setState(() => _error = '直连地址尚未就绪，请停止后重新配对');
           return;
         }
@@ -640,6 +683,7 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
     var stage = host.SharedMediaStartStage.storage;
     try {
       if (!current()) return;
+      _diagnostics.event(ShareDiagnosticEvent.mediaStart);
       await _downloads.init();
       final root = await getApplicationDocumentsDirectory();
       final candidates = downloadShareCandidates(
@@ -702,6 +746,7 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
         _shareCount = pending!.itemCount;
         _error = null;
       });
+      _diagnostics.event(ShareDiagnosticEvent.mediaReady, count: _shareCount);
     } catch (error) {
       await pending?.stop();
       if (current()) {
@@ -709,6 +754,10 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
         final failure = error is host.SharedMediaStartException
             ? error
             : host.SharedMediaStartException(stage);
+        _diagnostics.event(
+          ShareDiagnosticEvent.mediaFailure,
+          stage: failure.stage,
+        );
         if (mounted && generation == _generation)
           setState(() => _error = failure.message);
       }
@@ -722,6 +771,7 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
     int generation,
   ) async {
     guest.SharedLibraryClient? next;
+    _diagnostics.event(ShareDiagnosticEvent.libraryStart);
     try {
       final pairing = guest.SharedLibraryPairing.fromJson(descriptor.toJson());
       next =
@@ -740,7 +790,12 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
         _client = next;
         _items = list;
       });
-    } catch (_) {
+      _diagnostics.event(ShareDiagnosticEvent.libraryReady, count: list.length);
+    } catch (error) {
+      _diagnostics.event(
+        ShareDiagnosticEvent.libraryFailure,
+        fault: error is guest.SharedLibraryException ? error.fault : null,
+      );
       await next?.close();
       if (mounted && generation == _generation)
         setState(() => _error = '无法读取对方片库，请重新连接');
@@ -786,11 +841,13 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
         _mode = _Mode.guest;
         _error = null;
       });
+      _diagnostics.event(ShareDiagnosticEvent.scanAccepted);
       if (_state.guestConnected)
         _advanceInvite();
       else
         await _begin(_Mode.guest);
     } catch (_) {
+      _diagnostics.event(ShareDiagnosticEvent.scanRejected);
       if (mounted) setState(() => _error = '无效共享配对码，请重新扫码');
     }
   }
@@ -814,6 +871,7 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
       _error = null;
     });
     guest.SharedLibraryClient? next;
+    _diagnostics.event(ShareDiagnosticEvent.libraryStart);
     try {
       next =
           widget.clientFactory?.call(invite.pairing) ??
@@ -832,7 +890,12 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
         _client = next;
         _items = list;
       });
-    } catch (_) {
+      _diagnostics.event(ShareDiagnosticEvent.libraryReady, count: list.length);
+    } catch (error) {
+      _diagnostics.event(
+        ShareDiagnosticEvent.libraryFailure,
+        fault: error is guest.SharedLibraryException ? error.fault : null,
+      );
       await next?.close();
       if (mounted && !_leaving && generation == _generation) {
         setState(() => _error = '共享身份验证失败，请确认手机并重新扫码');
@@ -854,6 +917,7 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
     guest.SharedLibraryPlayback? lease;
     try {
       lease = await client.open(item);
+      _diagnostics.event(ShareDiagnosticEvent.playbackLeaseOpened);
       if (mounted && !_leaving) {
         await NavigationService.toPlayback(
           context,
@@ -865,10 +929,21 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
           autoMatch: false,
         );
       }
-    } catch (_) {
-      if (mounted) setState(() => _error = '无法读取影片，请确认共享手机仍在线');
+    } catch (error) {
+      _diagnostics.event(
+        ShareDiagnosticEvent.playbackFailure,
+        fault: error is guest.SharedLibraryException ? error.fault : null,
+      );
+      if (mounted) {
+        setState(() => _error = '无法读取影片，请确认共享手机仍在线');
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('无法读取影片，请确认共享手机仍在线')));
+      }
     } finally {
       await lease?.close();
+      if (lease != null)
+        _diagnostics.event(ShareDiagnosticEvent.playbackLeaseClosed);
       if (mounted) setState(() => _playing = false);
     }
   }
@@ -888,6 +963,10 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
         !_state.connected)
       return;
     final control = SharedTransferControl();
+    _diagnostics.event(
+      ShareDiagnosticEvent.receiveStart,
+      totalBytes: item.size,
+    );
     setState(() {
       _transfer = control;
       _transferId = item.id;
@@ -954,17 +1033,38 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
           groupIdentity: guest.sharedImportGroupIdentity(client, item),
         ),
       );
+      _diagnostics.event(
+        ShareDiagnosticEvent.receiveComplete,
+        receivedBytes: _received,
+        totalBytes: _transferSize,
+      );
       if (mounted && !_leaving)
         setState(() {
           _receivedItems.add(item.id);
           _transferStatus = '已接收，可在缓存中离线观看';
         });
     } on SharedTransferPaused {
+      _diagnostics.event(
+        ShareDiagnosticEvent.receivePaused,
+        receivedBytes: _received,
+        totalBytes: _transferSize,
+      );
       if (mounted && !_leaving)
         setState(() => _transferStatus = '已暂停，重连同一共享可继续');
     } on guest.SharedLibraryException catch (error) {
+      _diagnostics.event(
+        ShareDiagnosticEvent.receiveFailure,
+        fault: error.fault,
+        receivedBytes: _received,
+        totalBytes: _transferSize,
+      );
       if (mounted && !_leaving) setState(() => _transferStatus = error.message);
     } catch (_) {
+      _diagnostics.event(
+        ShareDiagnosticEvent.receiveFailure,
+        receivedBytes: _received,
+        totalBytes: _transferSize,
+      );
       if (mounted && !_leaving)
         setState(() => _transferStatus = '接收中断，已校验的部分保留');
     } finally {
@@ -974,6 +1074,12 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
   }
 
   Future<void> _closeTransport() async {
+    if (_server != null ||
+        _client != null ||
+        _controlServer != null ||
+        _controlClient != null ||
+        _transfer != null)
+      _diagnostics.event(ShareDiagnosticEvent.transportClosing);
     _transfer?.pause();
     _roleTimer?.cancel();
     _roleTimer = null;
@@ -1388,7 +1494,16 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
   Widget build(BuildContext context) {
     final error = _error ?? (_state.errorCode != null ? '手机直连暂时不可用，请重试' : null);
     return Scaffold(
-      appBar: AppBar(title: const Text('共享影片')),
+      appBar: AppBar(
+        title: const Text('共享影片'),
+        actions: [
+          IconButton(
+            tooltip: '复制共享诊断',
+            icon: const Icon(Icons.copy_outlined),
+            onPressed: _copySharingDiagnostics,
+          ),
+        ],
+      ),
       body: SafeArea(
         child: ListView(
           padding: const EdgeInsets.all(20),

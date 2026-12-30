@@ -682,6 +682,7 @@ void main() {
     expect(b.pairing.fingerprint, isNot(a.pairing.fingerprint));
     expect(fresh.resumeId, old.resumeId);
     expect(fresh.resumeRevision, old.resumeRevision);
+    expect(guest.sharedHistoryIdentity(b,fresh),guest.sharedHistoryIdentity(a,old));
     expect(fresh.group, isNot(old.group));
     expect(fresh.resumeGroup, old.resumeGroup);
     expect(fresh.resumeGroup, isNotNull);
@@ -753,6 +754,7 @@ void main() {
     final (changed, b, newer) = await session();
     expect(newer.resumeId, old.resumeId);
     expect(newer.resumeRevision, isNot(old.resumeRevision));
+    expect(guest.sharedHistoryIdentity(b,newer),isNot(guest.sharedHistoryIdentity(a,old)));
     await expectLater(copy(b, newer, SharedTransferControl()), throwsA(isA<guest.SharedLibraryException>()));
     expect(b.lengths, isEmpty);
     await b.close(); await changed.stop();
@@ -845,4 +847,53 @@ void main() {
     await transfer(SharedTransferControl()).timeout(const Duration(seconds:12));
     expect(client.lengths.length,greaterThan(1));expect(client.lengths.every((l)=>l<=128*1024),isTrue);expect(client.lengths.reduce((a,b)=>a+b),bytes.length);
   });
+
+
+  test('synthetic silent 4K A/B/A seeks decode the same frames through the TLS shared proxy', () async {
+    ProcessResult encoders;
+    try {
+      encoders=await Process.run('ffmpeg',['-hide_banner','-encoders']);
+    } on ProcessException {
+      markTestSkipped('FFmpeg unavailable; no 4K decoder claim');return;
+    }
+    if(encoders.exitCode!=0||!encoders.stdout.toString().contains('libx264')){
+      markTestSkipped('libx264 unavailable; no 4K decoder claim');return;
+    }
+    Future<ProcessResult> ff(List<String> args) async {
+      final r=await Process.run('ffmpeg',['-hide_banner','-loglevel','error',...args])
+          .timeout(const Duration(seconds:80));
+      // Do not print a temporary playback capability URL in error output.
+      expect(r.exitCode,0,reason:'synthetic FFmpeg operation');
+      return r;
+    }
+    Future<String> decode(String input,String at) async {
+      final r=await ff(['-threads','2','-ss',at,'-i',input,'-map','0:v:0',
+        '-an','-t','0.5','-f','framemd5','-']);
+      final rows=r.stdout.toString().split('\n')
+          .where((l)=>l.isNotEmpty&&!l.startsWith('#')).toList();
+      expect(rows.length,12);
+      return rows.map((l)=>l.split(',').last.trim()).join('\n');
+    }
+    final a=File(p.join(root.path,'synthetic-a.mp4'));
+    final b=File(p.join(root.path,'synthetic-b.mp4'));
+    for(final (file,filter) in [(a,'testsrc2=size=3840x2160:rate=24'),
+      (b,'testsrc2=size=3840x2160:rate=24,hue=h=90')]){
+      await ff(['-f','lavfi','-i',filter,'-an','-t','3','-c:v','libx264',
+        '-threads','2','-preset','ultrafast','-crf','12','-g','24',
+        '-pix_fmt','yuv420p','-movflags','+faststart',file.path]);
+    }
+    final expectedA=await decode(a.path,'1.0'),expectedB=await decode(b.path,'1.5'),
+       expectedA2=await decode(a.path,'2.0');
+    expect(expectedA,isNot(expectedB));
+    final server=await start(root,[item(a,title:'A'),item(b,title:'B')]);
+    addTearDown(server.stop);
+    final c=guest.SharedLibraryClient(guest.SharedLibraryPairing.fromJson(
+      server.pairing.toJson(),allowLoopbackForTesting:true));
+    addTearDown(c.close);
+    final items=await c.list(),first=items.singleWhere((i)=>i.title=='A'),second=items.singleWhere((i)=>i.title=='B');
+    for(final (media,where,expected) in [(first,'1.0',expectedA),(second,'1.5',expectedB),(first,'2.0',expectedA2)]){
+      final lease=await c.open(media);
+      try{expect(await decode(lease.url,where),expected);}finally{await lease.close();}
+    }
+  },timeout:const Timeout(Duration(minutes:4)));
 }

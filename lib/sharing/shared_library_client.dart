@@ -9,9 +9,23 @@ import 'package:baka/playback/domain/playback_episode.dart';
 import 'package:baka/playback/domain/playback_request.dart';
 
 /// No underlying socket/HTTP exception or pairing credential leaves this API.
+enum SharedLibraryFault {
+  other,
+  authorization,
+  identity,
+  diskSpace,
+  sourceRevision,
+  sourceDigest,
+  transport,
+}
+
 class SharedLibraryException implements Exception {
-  const SharedLibraryException(this.message);
+  const SharedLibraryException(
+    this.message, {
+    this.fault = SharedLibraryFault.other,
+  });
   final String message;
+  final SharedLibraryFault fault;
   @override
   String toString() => message;
 }
@@ -169,11 +183,20 @@ String? sharedImportGroupIdentity(
       .toString();
 }
 
+/// Resume is matched only for an unchanged, authenticated opaque file slot.
+/// Legacy peers retain their old session-scoped key. Never match by title,
+/// expose source identifiers or grant access on the strength of history.
 String sharedHistoryIdentity(
   SharedLibraryClient client,
   SharedLibraryItem item,
 ) => sha256
-    .convert(utf8.encode(client.pairing.fingerprint + ':' + item.id))
+    .convert(
+      utf8.encode(
+        item.resumeId != null && item.resumeRevision != null
+            ? 'shared-watch-v2:${item.resumeId}:${item.resumeRevision}:${item.size}'
+            : client.pairing.fingerprint + ':' + item.id,
+      ),
+    )
     .toString();
 
 class SharedLibraryClient {
@@ -248,9 +271,15 @@ class SharedLibraryClient {
     } on SharedLibraryException {
       rethrow;
     } on HandshakeException {
-      throw const SharedLibraryException('共享设备证书不匹配，请重新配对');
+      throw const SharedLibraryException(
+        '共享设备证书不匹配，请重新配对',
+        fault: SharedLibraryFault.identity,
+      );
     } catch (_) {
-      throw const SharedLibraryException('共享设备连接中断，请检查直连状态');
+      throw const SharedLibraryException(
+        '共享设备连接中断，请检查直连状态',
+        fault: SharedLibraryFault.transport,
+      );
     }
   }
 
@@ -269,7 +298,10 @@ class SharedLibraryClient {
       if (response.statusCode == 401 ||
           response.statusCode == 403 ||
           response.statusCode == 410) {
-        throw const SharedLibraryException('共享授权已失效，请重新配对');
+        throw const SharedLibraryException(
+          '共享授权已失效，请重新配对',
+          fault: SharedLibraryFault.authorization,
+        );
       }
       throw const SharedLibraryException('共享设备拒绝读取片库');
     }
@@ -294,10 +326,12 @@ class SharedLibraryClient {
         throw const SharedLibraryException('共享片库格式无效');
       }
       final items = <String, SharedLibraryItem>{};
+      final resumeIds = <String>{};
       for (final entry in value['items'] as List) {
         if (entry is! Map) throw const SharedLibraryException('共享片库格式无效');
         final item = SharedLibraryItem._fromJson(entry);
-        if (items.containsKey(item.id)) {
+        if (items.containsKey(item.id) ||
+            (item.resumeId != null && !resumeIds.add(item.resumeId!))) {
           throw const SharedLibraryException('共享片库存在重复条目');
         }
         items[item.id] = item;
@@ -419,7 +453,10 @@ class SharedLibraryClient {
         digest == null ||
         !_certFingerprint.hasMatch(digest)) {
       await response.listen(null).cancel();
-      throw const SharedLibraryException('续传校验失败，已保留下载进度');
+      throw const SharedLibraryException(
+        '续传校验失败，已保留下载进度',
+        fault: SharedLibraryFault.sourceDigest,
+      );
     }
     await response.drain<void>().timeout(const Duration(seconds: 15));
     if (_closed) throw const SharedLibraryException('连接已断开，请重新配对');

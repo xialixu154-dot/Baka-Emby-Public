@@ -13,6 +13,7 @@ import 'package:baka/services/download/download_manager.dart';
 import 'package:baka/sharing/shared_library_client.dart';
 import 'package:baka/services/offline_share/offline_shared_transfer.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _ReceivingClient extends SharedLibraryClient {
@@ -207,6 +208,26 @@ void main() {
       expect(mediaOpens, 1);
       expect(find.text('共享影片示例'), findsOneWidget);
       expect(calls, isNot(contains('beginReceive')));
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final clips = <String>[];
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          clips.add((call.arguments as Map)['text'] as String);
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      await tester.tap(find.byTooltip('复制共享诊断'));
+      await tester.pumpAndSettle();
+      expect(clips, hasLength(1));
+      expect(clips.single, contains('libraryReady count=1'));
+      expect(clips.single, isNot(contains('共享影片示例')));
+      expect(clips.single, isNot(contains('sample.mkv')));
+      expect(clips.single, isNot(contains(List.filled(43, 't').join())));
+      expect(clips.single, isNot(contains('02:11:22:33:44:55')));
       await tester.tap(find.text('断开连接'));
       await tester.pumpAndSettle();
       expect(calls.last, 'disconnect');

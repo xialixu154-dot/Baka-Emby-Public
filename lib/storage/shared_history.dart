@@ -63,8 +63,9 @@ class SharedWatchRecord {
 }
 
 /// Local-only history, separate keys from WebDAV and ordinary/cloud history.
-/// The SHA identity is session-scoped. Old sessions remain readable but cannot
-/// be mistaken for a current file or used to reconstruct an expired URL.
+/// The SHA identity is scoped to an authenticated file revision when offered;
+/// older peers use their session-scoped key. No row can reconstruct an expired
+/// URL or grant access: playback still resolves an item from the live library.
 class SharedHistoryStore {
   const SharedHistoryStore();
   static const searchKey = 'shared-local-v1:search',

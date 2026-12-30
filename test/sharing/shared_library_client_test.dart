@@ -27,6 +27,7 @@ class _Fixture {
   _Fixture(this.server);
   final HttpServer server;
   bool revoked = false, redirect = false, malformedRange = false;
+  bool duplicateResumeIds = false;
   int libraryRequests = 0, mediaRequests = 0, authFailures = 0;
   final requests = <(String, String?)>[];
 
@@ -82,7 +83,19 @@ class _Fixture {
                 'season': null,
                 'size': _size,
                 'filename': 'fixture.mp4',
+                if (duplicateResumeIds) 'resumeId': List.filled(64, 'a').join(),
+                if (duplicateResumeIds)
+                  'resumeRevision': List.filled(64, 'b').join(),
               },
+              if (duplicateResumeIds)
+                {
+                  'id': 'fixture_opaque_mediaid_02',
+                  'title': 'duplicate slot',
+                  'size': _size,
+                  'filename': 'other.mp4',
+                  'resumeId': List.filled(64, 'a').join(),
+                  'resumeRevision': List.filled(64, 'c').join(),
+                },
             ],
           }),
         );
@@ -160,6 +173,19 @@ Future<(int, Map<String, String>, List<int>)> _local(
 }
 
 void main() {
+  test(
+    'duplicate opaque resume slots are rejected instead of colliding in local partial files',
+    () async {
+      final fixture = await _Fixture.start();
+      addTearDown(() => fixture.server.close(force: true));
+      fixture.duplicateResumeIds = true;
+      final client = fixture.client();
+      addTearDown(client.close);
+      await expectLater(client.list(), throwsA(isA<SharedLibraryException>()));
+      expect(fixture.mediaRequests, 0);
+    },
+  );
+
   TestWidgetsFlutterBinding.ensureInitialized();
   final oldOverrides = HttpOverrides.current;
   setUp(() {
@@ -169,38 +195,42 @@ void main() {
     HttpOverrides.global = oldOverrides;
   });
 
-  test('Pairing rejects public hosts, noncanonical addresses, normal loopback and bad fields', () {
-    final base = {
-      'v': 1,
-      'host': '192.168.49.1',
-      'port': 12345,
-      'fingerprint': _pin(),
-      'token': _token,
-    };
-    expect(SharedLibraryPairing.fromJson(base).host, '192.168.49.1');
-    for (final host in [
-      '8.8.8.8',
-      '127.0.0.1',
-      '192.168.49.001',
-      'example.com',
-      '0.0.0.0',
-      '192.168.49.255',
-      '::1',
-    ]) {
+  test(
+    'Pairing rejects public hosts, noncanonical addresses, normal loopback and bad fields',
+    () {
+      final base = {
+        'v': 1,
+        'host': '192.168.49.1',
+        'port': 12345,
+        'fingerprint': _pin(),
+        'token': _token,
+      };
+      expect(SharedLibraryPairing.fromJson(base).host, '192.168.49.1');
+      for (final host in [
+        '8.8.8.8',
+        '127.0.0.1',
+        '192.168.49.001',
+        'example.com',
+        '0.0.0.0',
+        '192.168.49.255',
+        '::1',
+      ]) {
+        expect(
+          () => SharedLibraryPairing.fromJson({...base, 'host': host}),
+          throwsA(isA<SharedLibraryException>()),
+        );
+      }
       expect(
-        () => SharedLibraryPairing.fromJson({...base, 'host': host}),
+        () => SharedLibraryPairing.fromJson({...base, 'token': 'short'}),
         throwsA(isA<SharedLibraryException>()),
       );
-    }
-    expect(
-      () => SharedLibraryPairing.fromJson({...base, 'token': 'short'}),
-      throwsA(isA<SharedLibraryException>()),
-    );
-    expect(
-      () => SharedLibraryPairing.fromJson({...base, 'fingerprint': 'not-pin'}),
-      throwsA(isA<SharedLibraryException>()),
-    );
-  });
+      expect(
+        () =>
+            SharedLibraryPairing.fromJson({...base, 'fingerprint': 'not-pin'}),
+        throwsA(isA<SharedLibraryException>()),
+      );
+    },
+  );
 
   test('TLS pin and auth enforced before library access', () async {
     final fixture = await _Fixture.start();
@@ -234,71 +264,77 @@ void main() {
     expect(fixture.libraryRequests, 1);
   });
 
-  test('Original player lease supports pinned TLS GET, HEAD, seek, suffix, and no auth URI', () async {
-    final fixture = await _Fixture.start();
-    addTearDown(fixture.close);
-    final client = fixture.client();
-    addTearDown(client.close);
-    final item = (await client.list()).single;
-    final play = await client.open(item);
-    addTearDown(play.close);
-    expect(play.request.source, '_shared');
-    expect(play.request.episodes.single.lineAt(1), play.url);
-    expect(play.url, startsWith('http://127.0.0.1:'));
-    expect(play.url, isNot(contains(_token)));
-    expect(play.url, isNot(contains(_id)));
-    expect(jsonEncode(play.request.metadata), isNot(contains(_token)));
-    final head = await _local(play.url, method: 'HEAD');
-    expect(head.$1, 200);
-    expect(head.$2['content-length'], '$_size');
-    expect(head.$3, isEmpty);
-    final all = await _local(play.url);
-    expect(all.$1, 200);
-    expect(all.$3, _media);
-    final seek = await _local(play.url, range: 'bytes=1234-4321');
-    expect(seek.$1, 206);
-    expect(seek.$2['content-range'], 'bytes 1234-4321/$_size');
-    expect(seek.$3, _media.sublist(1234, 4322));
-    final suffix = await _local(play.url, range: 'bytes=-19');
-    expect(suffix.$1, 206);
-    expect(suffix.$3, _media.sublist(_size - 19));
-    final badRange = await _local(play.url, range: 'bytes=$_size-');
-    expect(badRange.$1, 416);
-    expect(badRange.$2['content-range'], 'bytes */$_size');
-    expect(fixture.requests, [
-      ('HEAD', null),
-      ('GET', null),
-      ('GET', 'bytes=1234-4321'),
-      (
-        'GET',
-        'bytes=' + (_size - 19).toString() + '-' + (_size - 1).toString(),
-      ),
-    ]);
-    expect(fixture.authFailures, 0);
-  });
+  test(
+    'Original player lease supports pinned TLS GET, HEAD, seek, suffix, and no auth URI',
+    () async {
+      final fixture = await _Fixture.start();
+      addTearDown(fixture.close);
+      final client = fixture.client();
+      addTearDown(client.close);
+      final item = (await client.list()).single;
+      final play = await client.open(item);
+      addTearDown(play.close);
+      expect(play.request.source, '_shared');
+      expect(play.request.episodes.single.lineAt(1), play.url);
+      expect(play.url, startsWith('http://127.0.0.1:'));
+      expect(play.url, isNot(contains(_token)));
+      expect(play.url, isNot(contains(_id)));
+      expect(jsonEncode(play.request.metadata), isNot(contains(_token)));
+      final head = await _local(play.url, method: 'HEAD');
+      expect(head.$1, 200);
+      expect(head.$2['content-length'], '$_size');
+      expect(head.$3, isEmpty);
+      final all = await _local(play.url);
+      expect(all.$1, 200);
+      expect(all.$3, _media);
+      final seek = await _local(play.url, range: 'bytes=1234-4321');
+      expect(seek.$1, 206);
+      expect(seek.$2['content-range'], 'bytes 1234-4321/$_size');
+      expect(seek.$3, _media.sublist(1234, 4322));
+      final suffix = await _local(play.url, range: 'bytes=-19');
+      expect(suffix.$1, 206);
+      expect(suffix.$3, _media.sublist(_size - 19));
+      final badRange = await _local(play.url, range: 'bytes=$_size-');
+      expect(badRange.$1, 416);
+      expect(badRange.$2['content-range'], 'bytes */$_size');
+      expect(fixture.requests, [
+        ('HEAD', null),
+        ('GET', null),
+        ('GET', 'bytes=1234-4321'),
+        (
+          'GET',
+          'bytes=' + (_size - 19).toString() + '-' + (_size - 1).toString(),
+        ),
+      ]);
+      expect(fixture.authFailures, 0);
+    },
+  );
 
-  test('Revocation, malformed response, redirects and closed playback never accepted', () async {
-    final fixture = await _Fixture.start();
-    addTearDown(fixture.close);
-    final client = fixture.client();
-    addTearDown(client.close);
-    final play = await client.open((await client.list()).single);
-    fixture.redirect = true;
-    expect((await _local(play.url)).$1, 502);
-    fixture.redirect = false;
-    fixture.malformedRange = true;
-    expect((await _local(play.url, range: 'bytes=5-6')).$1, 502);
-    fixture.malformedRange = false;
-    fixture.revoked = true;
-    expect((await _local(play.url)).$1, 401);
-    await expectLater(client.list(), throwsA(isA<SharedLibraryException>()));
-    await play.close();
-    await expectLater(_local(play.url), throwsA(anything));
-    fixture.revoked = false;
-    expect((await client.list()).length, 1);
-    final next = await client.open((await client.list()).single);
-    await client.close();
-    await expectLater(_local(next.url), throwsA(anything));
-    await expectLater(client.list(), throwsA(isA<SharedLibraryException>()));
-  });
+  test(
+    'Revocation, malformed response, redirects and closed playback never accepted',
+    () async {
+      final fixture = await _Fixture.start();
+      addTearDown(fixture.close);
+      final client = fixture.client();
+      addTearDown(client.close);
+      final play = await client.open((await client.list()).single);
+      fixture.redirect = true;
+      expect((await _local(play.url)).$1, 502);
+      fixture.redirect = false;
+      fixture.malformedRange = true;
+      expect((await _local(play.url, range: 'bytes=5-6')).$1, 502);
+      fixture.malformedRange = false;
+      fixture.revoked = true;
+      expect((await _local(play.url)).$1, 401);
+      await expectLater(client.list(), throwsA(isA<SharedLibraryException>()));
+      await play.close();
+      await expectLater(_local(play.url), throwsA(anything));
+      fixture.revoked = false;
+      expect((await client.list()).length, 1);
+      final next = await client.open((await client.list()).single);
+      await client.close();
+      await expectLater(_local(next.url), throwsA(anything));
+      await expectLater(client.list(), throwsA(isA<SharedLibraryException>()));
+    },
+  );
 }

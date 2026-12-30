@@ -117,7 +117,7 @@ class OfflineSharedTransfer {
         if(existing){
           if(!await revision.exists()||await revision.length()!=64||
               await revision.readAsString()!=remoteRevision){
-            throw const SharedLibraryException('对方原文件已变更或续传记录不完整，已保留本机文件');
+            throw const SharedLibraryException('对方原文件已变更或续传记录不完整，已保留本机文件', fault: SharedLibraryFault.sourceRevision);
           }
         }else{
           await revision.writeAsString(remoteRevision,flush:true);
@@ -141,7 +141,7 @@ class OfflineSharedTransfer {
       }
       final disk=await availableBytes();
       final chunksLeft=(item.size-received+_chunk-1)~/_chunk;
-      if(disk<item.size-received+chunksLeft*_digestBytes+_reserve)throw const SharedLibraryException('手机剩余空间不足');
+      if(disk<item.size-received+chunksLeft*_digestBytes+_reserve)throw const SharedLibraryException('手机剩余空间不足', fault: SharedLibraryFault.diskSpace);
       writer=await part.open(mode:FileMode.append);
       hashes=await journal.open(mode:FileMode.append);
       final count=received==item.size?(received+_chunk-1)~/_chunk:received~/_chunk;
@@ -246,7 +246,7 @@ class OfflineSharedTransfer {
             onWaiting?.call('正在确认已下载部分，无需重新传输');
             final actual=await client.readPrefixDigest(item,checked,length);
             if(control.cancelled)throw const SharedTransferPaused();
-            if(actual!=expected)throw const SharedLibraryException('原文件内容已变更，已保留本机下载进度');
+            if(actual!=expected)throw const SharedLibraryException('原文件内容已变更，已保留本机下载进度', fault: SharedLibraryFault.sourceDigest);
             break;
           }on SharedTransferDeferred catch(wait){
             onWaiting?.call(wait.playback?'对方播放优先，等待续传校验':'共享手机繁忙，等待续传校验');
