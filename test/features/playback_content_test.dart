@@ -31,6 +31,8 @@ import 'package:baka/source/models/source_rule.dart';
 import 'package:baka/source/runtime/source_operation.dart';
 import 'package:baka/source/source_adapter.dart';
 
+import 'package:baka/widgets/episode/episode_list_dialog.dart';
+
 import '../support/app_dependencies.dart';
 
 /// Replaces the shared transport with one that records request paths.
@@ -221,6 +223,42 @@ void main() {
       Instances.sp = await SharedPreferences.getInstance();
       configurePlaybackServices();
     });
+    testWidgets('offline player episode sheet opens current season and chooses another season', (tester) async {
+      final content = PlaybackContent(
+        request: PlaybackRequest(
+          source: '_local', episodeIndex: 1,
+          episodes: const [
+            PlaybackEpisode(title: '季 1 · 集 2', lines: ['/fixture/one']),
+            PlaybackEpisode(title: '季 2 · 集 1', lines: ['/fixture/two']),
+          ],
+          metadata: const {'episodeSeasons': [1, 2], 'downloadedEpisodeDanmakuPaths': ['/fixture/one.json', '/fixture/two.json']},
+        ),
+        sources: sourceRepository, collections: collections, history: historyRepository,
+      );
+      addTearDown(content.dispose);
+      int? selected;
+      await tester.pumpWidget(MaterialApp(home: Scaffold(body: Builder(builder: (context) =>
+        TextButton(onPressed: () async { selected = await showEpisodeListDialog(context: context, content: content, isFullScreen: true); },
+          child: const Text('打开选集'))))));
+      await tester.tap(find.text('打开选集'));
+      await tester.pumpAndSettle();
+      expect(find.text('季 2 · 集 1'), findsOneWidget);
+      expect(find.text('季 1 · 集 2'), findsNothing);
+      expect(find.byIcon(Icons.download_rounded), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('player-episode-season')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('第 1 季').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('季 1 · 集 2'));
+      await tester.pumpAndSettle();
+      expect(selected, 0);
+      expect(content.danmakuPath, '/fixture/two.json');
+      content.request.select(0);
+      expect(content.danmakuPath, '/fixture/one.json');
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     test('追番先回显，旧读取不覆盖新状态，取消失败恢复已保存的记录', () async {
       final repo = _PendingCollections();
       final content = PlaybackContent(

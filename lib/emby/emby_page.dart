@@ -710,7 +710,7 @@ class _LibraryState extends State<_Library> {
     );
   }
 
-  Future<void> _open(EmbyItem item, {bool? direct}) async {
+  Future<void> _open(EmbyItem item, {bool? direct, EmbyItem? series}) async {
     if (_opening) return;
     if (item.folder) {
       if (item.type == 'Series') {
@@ -750,6 +750,7 @@ class _LibraryState extends State<_Library> {
           item,
           EmbySelection(source),
           resumePosition(item, source, saved),
+          series: series,
         );
       } else {
         await NavigationService.push<void>(
@@ -771,7 +772,64 @@ class _LibraryState extends State<_Library> {
     EmbySelection choice,
     int position, {
     bool allowCrossResume = true,
+    EmbyItem? series,
   }) async {
+    // Use an actual parent identity from the authorized catalog, not title matching.
+    final seriesId = item.raw['SeriesId'];
+    final seriesName = item.raw['SeriesName'];
+    final parent = series ?? (item.type == 'Episode' && seriesId is String &&
+        seriesId.isNotEmpty ? EmbyItem({
+          'Id': seriesId, 'Name': seriesName is String ? seriesName : item.title,
+          'Type': 'Series',
+        }) : null);
+    final account = widget.account;
+    var current = (item: item, choice: choice, position: position);
+    var crossResume = allowCrossResume;
+    while (mounted && identical(account, widget.account)) {
+      final next = await _playOne(current.item, current.choice, current.position,
+          allowCrossResume: crossResume, series: parent);
+      if (next == null) break;
+      current = next;
+      crossResume = true;
+    }
+  }
+
+  Future<({EmbyItem item, EmbySelection choice, int position})?> _playOne(
+    EmbyItem item,
+    EmbySelection choice,
+    int position, {
+    required bool allowCrossResume,
+    required EmbyItem? series,
+  }) async {
+    final account = widget.account;
+    ({EmbyItem item, EmbySelection choice, int position})? next;
+    Future<bool> pick(BuildContext playerContext) async {
+      if (series == null || !mounted || !identical(account, widget.account)) return false;
+      final selected = await showModalBottomSheet<EmbyItem>(
+        context: playerContext,
+        isScrollControlled: true,
+        useSafeArea: true,
+        builder: (_) => _EmbyEpisodeSheet(series, this, currentId: item.id),
+      );
+      if (!playerContext.mounted || !mounted ||
+          !identical(account, widget.account) || selected == null ||
+          selected.id == item.id || selected.type != 'Episode') return false;
+      try {
+        final sources = await _client.sources(account, selected);
+        if (!playerContext.mounted || !mounted || !identical(account, widget.account) ||
+            ModalRoute.of(playerContext)?.isCurrent != true) return false;
+        final saved = history.get(selected.id);
+        final source = sources.where((s) => s.id == saved?['source']).firstOrNull ?? sources.first;
+        next = (item: selected, choice: EmbySelection(source),
+            position: resumePosition(selected, source, saved));
+        return true;
+      } on EmbyError catch (e) {
+        if (playerContext.mounted) _notice(e.message);
+      } catch (_) {
+        if (playerContext.mounted) _notice('无法读取所选剧集的播放线路，请重试。');
+      }
+      return false;
+    }
     EmbyStream? stream;
     int? response;
     try {
@@ -780,7 +838,7 @@ class _LibraryState extends State<_Library> {
         item,
         choice.source,
       );
-      if (!mounted) return;
+      if (!mounted || !identical(account, widget.account)) return null;
       stream = await EmbyStream.open(
         playback.url,
         _client.headers(widget.account),
@@ -792,7 +850,7 @@ class _LibraryState extends State<_Library> {
         },
         approveExternalOrigin: _approveVideoOrigin,
       );
-      if (!mounted) return;
+      if (!mounted || !identical(account, widget.account)) return null;
       _record('已获得原画直放地址');
       await NavigationService.toPlayback(
         context,
@@ -805,6 +863,8 @@ class _LibraryState extends State<_Library> {
             'localFilePath': stream.url.toString(),
             'id': 0,
             'embyDirect': true,
+            if (series != null && item.type == 'Episode')
+              'directEpisodePicker': pick,
             'embyPlayback': EmbyPlayback(
               widget.account,
               item,
@@ -838,6 +898,7 @@ class _LibraryState extends State<_Library> {
     } finally {
       await stream?.close();
     }
+    return next;
   }
 
   @override

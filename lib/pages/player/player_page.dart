@@ -103,6 +103,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   /// 状态卡还开着时不再弹第二张；写入过程不拦下一次点击。
   bool _collectionSheetOpen = false;
+  bool _episodePickerOpen = false;
 
   @override
   void initState() {
@@ -181,19 +182,34 @@ class _PlayerPageState extends State<PlayerPage> {
   }) async {
     final content = _content;
     final request = content.request;
-    final index = await showEpisodeListDialog(
-      context: context,
-      content: content,
-      isFullScreen:
-          fullscreen && (downloadMode || !Instances.isDesktopPlatform),
-      startInDownloadMode: downloadMode,
-      onLineChanged: _session.changeLine,
-      onSetEpisodeWatched: _session.quickMarkGrid
-          ? _session.setEpisodeWatched
-          : null,
-    );
-    if (mounted && index != null && identical(request, content.request)) {
-      await _session.switchEpisode(index);
+    if (_episodePickerOpen) return;
+    _episodePickerOpen = true;
+    try {
+      final external = request.metadata['directEpisodePicker'];
+      if (!downloadMode && external is Future<bool> Function(BuildContext)) {
+        final selected = await external(context);
+        if (mounted && selected && identical(request, content.request) &&
+            ModalRoute.of(context)?.isCurrent == true) {
+          await Navigator.of(context).maybePop();
+        }
+        return;
+      }
+      final index = await showEpisodeListDialog(
+        context: context,
+        content: content,
+        isFullScreen:
+            fullscreen && (downloadMode || !Instances.isDesktopPlatform),
+        startInDownloadMode: downloadMode,
+        onLineChanged: _session.changeLine,
+        onSetEpisodeWatched: _session.quickMarkGrid
+            ? _session.setEpisodeWatched
+            : null,
+      );
+      if (mounted && index != null && identical(request, content.request)) {
+        await _session.switchEpisode(index);
+      }
+    } finally {
+      _episodePickerOpen = false;
     }
   }
 
@@ -515,6 +531,9 @@ class _PlayerPageState extends State<PlayerPage> {
         _content.isLocalSource &&
         _content.request.downloadTaskPrefix.startsWith('webdav_');
     final multipleEpisodes = _content.videoList.length > 1;
+    final canPick = !local || multipleEpisodes ||
+        _content.request.metadata['episodeSeries'] == true ||
+        _content.request.metadata['directEpisodePicker'] is Future<bool> Function(BuildContext);
     if (!_session.hasOpenedMedia) {
       if (!local) return _buildPlaybackStatus();
       return Center(
@@ -539,9 +558,7 @@ class _PlayerPageState extends State<PlayerPage> {
       restoreWindowOnDispose: !_androidPhone || !local,
       canSearchSource: !local,
       onNextEpisode: _session.nextEpisodeAction,
-      onPickEpisode: !local || (webDav && multipleEpisodes)
-          ? _showEpisodePicker
-          : null,
+      onPickEpisode: canPick ? _showEpisodePicker : null,
       onDownload: webDav
           ? ({required bool fullscreen}) =>
                 _showEpisodePicker(downloadMode: true, fullscreen: fullscreen)
@@ -556,8 +573,7 @@ class _PlayerPageState extends State<PlayerPage> {
           children: [
             if (!local)
               button(Icons.group_rounded, _showWatchParty)
-            else if (!webDav && multipleEpisodes)
-              button(Icons.video_library_rounded, _showEpisodePicker),
+            // The labelled bottom-bar picker is shared by all direct sources.
             if (!_content.isSharedSource)
               button(Icons.cast_connected_rounded, _showCast),
             button(Icons.more_horiz_rounded, _showSettings),

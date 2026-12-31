@@ -47,6 +47,8 @@ void main() {
     show.episodes.addAll([second, foreign, first]);
     final request = createWebDavPlaybackRequest(provider, show, first)!;
     expect(request.episodes.length, 2);
+    expect(request.metadata['episodeSeries'], true);
+    expect(request.metadata['episodeSeasons'], [1, 2]);
     expect(request.metadata['historyWorkId'], 'imdb:series:tt1234567');
     expect(request.metadata['historyWorkIds'], [
       'imdb:series:tt1234567',

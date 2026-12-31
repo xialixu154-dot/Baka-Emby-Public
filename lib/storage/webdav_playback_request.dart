@@ -62,6 +62,9 @@ PlaybackRequest? createWebDavPlaybackRequest(
     httpHeaders: provider.httpHeaders,
     metadata: {
       'title': title.metadataTitle ?? title.title,
+      'episodeSeries': title.series,
+      if (title.series)
+        'episodeSeasons': entries.map((e) => e.season ?? 1).toList(growable: false),
       if (ids.isNotEmpty) 'historyWorkId': ids.first,
       if (ids.isNotEmpty) 'historyWorkIds': ids,
       'historyRouteScope': provider.routeScope,

@@ -1,7 +1,7 @@
 import 'package:baka/pages/download/frame_export_page.dart';
 import 'package:baka/pages/download/offline_share_page.dart';
 import 'package:baka/emby/emby_client.dart';
-import 'package:baka/playback/domain/playback_request.dart';
+import 'package:baka/services/download/download_playback_request.dart';
 import 'package:baka/widgets/anime/post_card.dart';
 import 'package:baka/utils/format_utils.dart';
 import 'package:flutter/material.dart';
@@ -786,14 +786,7 @@ class _TaskCard extends StatelessWidget {
         if (task.filePath != null) {
           NavigationService.toPlayback(
             context,
-            PlaybackRequest.fromMap({
-              'source': '_local',
-              'title': task.title,
-              'episodeTitle': task.subtitle,
-              'localFilePath': task.filePath!,
-              'danmakuPath': task.danmakuPath,
-              'id': 0,
-            }),
+            createDownloadedPlaybackRequest(task, service.tasks),
             autoMatch: false,
           );
         }

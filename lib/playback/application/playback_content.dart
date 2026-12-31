@@ -160,7 +160,14 @@ class PlaybackContent {
       ? currentVideoItem?.lineAt(currUrl)
       : data['localFilePath'] as String?;
 
-  String? get danmakuPath => data['danmakuPath'] as String?;
+  String? get danmakuPath {
+    final paths = data['downloadedEpisodeDanmakuPaths'];
+    if (paths is List && currPlayIndex >= 0 && currPlayIndex < paths.length) {
+      final path = paths[currPlayIndex];
+      return path is String ? path : null;
+    }
+    return data['danmakuPath'] as String?;
+  }
 
   BgmInfo bgmInfo = const BgmInfo();
   Map<String, dynamic>? bgmDetailData;

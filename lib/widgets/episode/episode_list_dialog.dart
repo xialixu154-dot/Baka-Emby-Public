@@ -93,6 +93,16 @@ class _EpisodeListDialogState extends State<_EpisodeListDialog> {
 
   final Set<int> _marking = {};
   List<int>? _visibleIndexes;
+  int? _season;
+  late final List<int>? _episodeSeasons = _readSeasons();
+  List<int>? _readSeasons() {
+    final value = widget.request.metadata['episodeSeasons'];
+    if (value is! List || value.length != widget.request.episodes.length ||
+        value.any((s) => s is! int)) return null;
+    return value.cast<int>();
+  }
+  bool get _canDownload => !widget.content.isDirectSource ||
+      widget.request.downloadTaskPrefix.startsWith('webdav_');
   bool get _currentRequest => identical(widget.request, widget.content.request);
   late final _lineIndexes = widget.request.lineIndexesAt(widget.currentIndex);
 
@@ -100,7 +110,13 @@ class _EpisodeListDialogState extends State<_EpisodeListDialog> {
   void initState() {
     super.initState();
     _searchController.addListener(_onSearchChanged);
-    _downloadMode = widget.startInDownloadMode;
+    _downloadMode = widget.startInDownloadMode && _canDownload;
+    final seasons = _episodeSeasons;
+    if (!_downloadMode && seasons != null && seasons.toSet().length > 1 &&
+        widget.currentIndex >= 0 && widget.currentIndex < seasons.length) {
+      _season = seasons[widget.currentIndex];
+      _applyFilter();
+    }
     if (_downloadMode) _loadQueuedEpisodes();
   }
 
@@ -131,13 +147,21 @@ class _EpisodeListDialogState extends State<_EpisodeListDialog> {
     if (_query == query) return;
     setState(() {
       _query = query;
-      _visibleIndexes = query.isEmpty
-          ? null
-          : PlaybackEpisodeCatalog.filterIndexes(
-              widget.request.episodes,
-              query,
-            );
+      _applyFilter();
     });
+  }
+
+  void _applyFilter() {
+    final season = _season;
+    final seasons = _episodeSeasons;
+    final matching = _query.isEmpty ? null :
+        PlaybackEpisodeCatalog.filterIndexes(widget.request.episodes, _query);
+    if (season == null || seasons == null) {
+      _visibleIndexes = matching;
+    } else {
+      _visibleIndexes = (matching ?? List<int>.generate(seasons.length, (i) => i))
+          .where((i) => seasons[i] == season).toList(growable: false);
+    }
   }
 
   int get _availableCount => _queuedIndexes == null
@@ -159,6 +183,8 @@ class _EpisodeListDialogState extends State<_EpisodeListDialog> {
       _queuedIndexes = null;
       _selectByDefault = false;
       _exceptions.clear();
+      if (_downloadMode) _season = null;
+      _applyFilter();
     });
     if (_downloadMode) _loadQueuedEpisodes();
   }
@@ -291,6 +317,20 @@ class _EpisodeListDialogState extends State<_EpisodeListDialog> {
           ),
           const SizedBox(height: 10),
         ],
+        if (!_downloadMode && (_episodeSeasons?.toSet().length ?? 0) > 1)
+          DropdownButton<int>(
+            key: const ValueKey('player-episode-season'),
+            value: _season ?? -1,
+            isExpanded: true,
+            dropdownColor: widget.isFullScreen ? Colors.black87 : null,
+            style: TextStyle(color: textColor ?? Theme.of(context).colorScheme.onSurface),
+            items: [
+              const DropdownMenuItem<int>(value: -1, child: Text('全部季')),
+              for (final season in (_episodeSeasons!.toSet().toList()..sort()))
+                DropdownMenuItem<int>(value: season, child: Text(season == 0 ? '特别篇' : '第 $season 季')),
+            ],
+            onChanged: (season) => setState(() { _season = season == -1 ? null : season; _applyFilter(); }),
+          ),
         if (showSearch) ...[
           _buildSearchField(textColor),
           const SizedBox(height: 10),
@@ -362,7 +402,7 @@ class _EpisodeListDialogState extends State<_EpisodeListDialog> {
             color: textColor,
           ),
         ),
-        IconButton(
+        if (_canDownload) IconButton(
           onPressed: _toggleDownloadMode,
           icon: Icon(
             _downloadMode ? Icons.close_rounded : Icons.download_rounded,

@@ -353,7 +353,7 @@ class _SeriesDetailState extends State<_SeriesDetail> {
     if (item == null || busy) return;
     setState(() => busy = true);
     try {
-      await widget.library._open(item, direct: true);
+      await widget.library._open(item, direct: true, series: widget.item);
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -471,8 +471,9 @@ class _SeriesDetailState extends State<_SeriesDetail> {
 }
 
 class _EmbyEpisodeSheet extends StatefulWidget {
-  const _EmbyEpisodeSheet(this.series, this.library, {this.batch = false});
+  const _EmbyEpisodeSheet(this.series, this.library, {this.batch = false, this.currentId});
   final bool batch;
+  final String? currentId;
   final EmbyItem series;
   final _LibraryState library;
   @override
@@ -646,7 +647,8 @@ class _EmbyEpisodeSheetState extends State<_EmbyEpisodeSheet> {
                   title: Text(item.label),
                   trailing: item.folder
                       ? const Icon(Icons.chevron_right)
-                      : null,
+                      : item.id == widget.currentId ? const Icon(Icons.check) : null,
+                  selected: item.id == widget.currentId,
                   onTap: busy
                       ? null
                       : () => item.type == 'Season'

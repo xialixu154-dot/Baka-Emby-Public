@@ -190,6 +190,26 @@ void main() {
       },
     );
 
+    testWidgets('direct player has a visible episode button without download action', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(640, 320));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final controller = PlaybackController()..setControlsVisible(true);
+      final picks = <bool>[];
+      await tester.pumpWidget(MaterialApp(home: Scaffold(body: BakaPlayer(
+        controller: controller, full: true,
+        onPickEpisode: ({required fullscreen}) => picks.add(fullscreen),
+      ))));
+      await tester.pump();
+      final button = find.byKey(const ValueKey('webdav-player-episodes'));
+      expect(button, findsOneWidget);
+      expect(find.byKey(const ValueKey('webdav-player-download')), findsNothing);
+      await tester.tap(button);
+      expect(picks, [true]);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+      await controller.dispose();
+    });
+
     testWidgets(
       'drag preview never publishes watch progress and can be cancelled',
       (tester) async {

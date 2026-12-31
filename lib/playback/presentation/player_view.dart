@@ -948,10 +948,10 @@ class _BakaPlayerState extends State<BakaPlayer> with WidgetsBindingObserver {
         );
       },
     );
-    // WebDAV has no separate detail page. Give movies and series a direct
-    // download entrance and give series an explicitly labelled episode picker.
+    // A labelled episode action is independent of the download capability.
+    // Offline and Emby playlists can select episodes without re-downloading.
     final mediaActions = <Widget>[
-      if (widget.onDownload != null && widget.onPickEpisode != null)
+      if (widget.onPickEpisode != null)
         OutlinedButton.icon(
           key: const ValueKey('webdav-player-episodes'),
           style: BottomControl.actionStyle(isWide, foreground: Colors.white),
