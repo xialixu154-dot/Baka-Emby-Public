@@ -572,7 +572,7 @@ class _PlayerPageState extends State<PlayerPage> {
           spacing: local ? 8 : 12,
           children: [
             if (!local)
-              button(Icons.group_rounded, _showWatchParty)
+              button(Icons.group_rounded, _showWatchParty),
             // The labelled bottom-bar picker is shared by all direct sources.
             if (!_content.isSharedSource)
               button(Icons.cast_connected_rounded, _showCast),
