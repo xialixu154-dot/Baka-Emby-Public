@@ -166,6 +166,38 @@ class SharedLibraryItem {
   final String? group, resumeId, resumeRevision, resumeGroup;
 }
 
+/// Exact group/season metadata from the authenticated shared catalog. Never
+/// infer siblings from a filename, display title, or remembered history.
+List<SharedLibraryItem> sharedEpisodeGroup(
+  SharedLibraryItem selected,
+  Iterable<SharedLibraryItem> catalog,
+) {
+  final group = selected.group;
+  if (group == null) return List.unmodifiable([selected]);
+  final entries = <String, SharedLibraryItem>{
+    selected.id: selected,
+    for (final item in catalog)
+      if (item.group == group &&
+          item.resumeGroup == selected.resumeGroup &&
+          item.id != selected.id)
+        item.id: item,
+  }.values.toList();
+  int? number(SharedLibraryItem item) => int.tryParse(
+    RegExp(r'^第\s*(\d+)\s*集$').firstMatch(item.episode)?.group(1) ?? '',
+  );
+  entries.sort((a, b) {
+    final season = (a.season ?? 10000).compareTo(b.season ?? 10000);
+    if (season != 0) return season;
+    final episode = (number(a) ?? 0x7fffffff).compareTo(
+      number(b) ?? 0x7fffffff,
+    );
+    if (episode != 0) return episode;
+    final label = a.episode.compareTo(b.episode);
+    return label != 0 ? label : a.id.compareTo(b.id);
+  });
+  return List.unmodifiable(entries);
+}
+
 /// Group provenance only. It never grants access to any file or peer.
 String? sharedImportGroupIdentity(
   SharedLibraryClient client,
@@ -467,12 +499,16 @@ class SharedLibraryClient {
     if (_closed || !identical(_items[item.id], item)) {
       throw const SharedLibraryException('片库已更新，请重新选择影片');
     }
+    // Only this authenticated catalog supplies siblings. Each remains a
+    // separate, host-validated media entry with its own loopback capability.
+    final entries = sharedEpisodeGroup(item, _items.values);
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    if (_closed) {
+    if (_closed ||
+        entries.any((entry) => !identical(_items[entry.id], entry))) {
       await server.close(force: true);
-      throw const SharedLibraryException('连接已断开，请重新配对');
+      throw const SharedLibraryException('片库已更新，请重新选择影片');
     }
-    final lease = SharedLibraryPlayback._(this, item, server);
+    final lease = SharedLibraryPlayback._(this, item, entries, server);
     _leases.add(lease);
     server.listen(
       lease._serve,
@@ -523,39 +559,89 @@ class _ByteRange {
 /// never enter mpv, a PlaybackRequest, or a media URL. Closing revokes the
 /// loopback capability, and closes active serving connections immediately.
 class SharedLibraryPlayback {
-  SharedLibraryPlayback._(this._client, this.item, this._server)
-    : _port = _server.port,
-      _secret = base64UrlEncode(
-        List.generate(32, (_) => Random.secure().nextInt(256)),
-      ).replaceAll('=', '');
+  SharedLibraryPlayback._(this._client, this.item, this._entries, this._server)
+    : _port = _server.port {
+    final random = Random.secure();
+    for (final entry in _entries) {
+      String path;
+      do {
+        final secret = base64UrlEncode(
+          List.generate(32, (_) => random.nextInt(256)),
+        ).replaceAll('=', '');
+        path = '/$secret/media';
+      } while (_routes.containsKey(path));
+      _routes[path] = entry;
+      _urls[entry.id] = 'http://127.0.0.1:$_port$path';
+    }
+  }
   final SharedLibraryClient _client;
   final SharedLibraryItem item;
+  final List<SharedLibraryItem> _entries;
   final HttpServer _server;
   final int _port;
-  final String _secret;
+  final _routes = <String, SharedLibraryItem>{};
+  final _urls = <String, String>{};
   final _active = <HttpClientRequest>{};
   bool _closed = false;
   Future<void>? _closing;
 
-  String get url =>
-      'http://127.0.0.1:' + _port.toString() + '/' + _secret + '/media';
+  // Preserve the original entry's stream URL for existing callers.
+  String get url => _urls[item.id]!;
+
+  String _episodeLabel(SharedLibraryItem entry) => entry.episode.isEmpty
+      ? (_entries.length > 1 ? entry.filename : entry.title)
+      : entry.episode;
+  bool get _multiSeason =>
+      _entries.map((entry) => entry.season).toSet().length > 1;
+  String _seasonLabel(SharedLibraryItem entry) => entry.season == null
+      ? '季数未知'
+      : entry.season == 0
+      ? '特别篇'
+      : '季 ${entry.season}';
+  String _pickerLabel(SharedLibraryItem entry) => _multiSeason
+      ? '${_seasonLabel(entry)} · ${_episodeLabel(entry)}'
+      : _episodeLabel(entry);
+  String _historyLabel(SharedLibraryItem entry) =>
+      entry.season != null || _multiSeason
+      ? '${_seasonLabel(entry)} · ${_episodeLabel(entry)}'
+      : entry.episode;
 
   late final PlaybackRequest request = PlaybackRequest(
     source: '_shared',
-    episodeIndex: 0,
+    episodeIndex: _entries.indexOf(item),
     lineIndex: 1,
-    episodes: [
-      PlaybackEpisode(
-        title: item.episode.isEmpty ? item.title : item.episode,
-        lines: [url],
-      ),
-    ],
+    episodes: List.unmodifiable([
+      for (final entry in _entries)
+        PlaybackEpisode(
+          title: _pickerLabel(entry),
+          lines: List.unmodifiable([_urls[entry.id]!]),
+        ),
+    ]),
     metadata: {
       'title': item.title,
       'episodeTitle': item.episode,
       'sourceDisplayName': '离线共享',
-      // Hashed session/item identity, never a credential or raw remote URI.
+      // Hashed session/item identities only. Never let a switched episode
+      // overwrite another entry's watch history or picture preferences.
       'sharedIdentity': sharedHistoryIdentity(_client, item),
+      'sharedEpisodeHistory': List.unmodifiable([
+        for (final entry in _entries)
+          Map<String, String>.unmodifiable({
+            'identity': sharedHistoryIdentity(_client, entry),
+            'title': entry.title,
+            'episode': _historyLabel(entry),
+          }),
+      ]),
+      'episodeSeries':
+          _entries.length > 1 ||
+          item.season != null ||
+          (item.group != null &&
+              RegExp(r'^第\s*\d+\s*集$').hasMatch(item.episode)),
+      if (_multiSeason)
+        // -2 is an explicit "unknown season" bucket, never season one.
+        'episodeSeasons': List.unmodifiable(
+          _entries.map((e) => e.season ?? -2),
+        ),
       'id': 0,
     },
   );
@@ -563,13 +649,13 @@ class SharedLibraryPlayback {
   Future<void> _finish(
     HttpResponse response,
     int status, {
-    bool range = false,
+    int? rangeSize,
   }) async {
     response.statusCode = status;
-    if (range)
+    if (rangeSize != null)
       response.headers.set(
         HttpHeaders.contentRangeHeader,
-        'bytes */' + item.size.toString(),
+        'bytes */' + rangeSize.toString(),
       );
     response.contentLength = 0;
     await response.close();
@@ -580,11 +666,13 @@ class SharedLibraryPlayback {
     HttpClientResponse? upstream;
     var headersSent = false;
     try {
+      final item = _routes[request.uri.path];
       if (_closed ||
           _client._closed ||
           request.uri.hasQuery ||
           request.uri.hasFragment ||
-          request.uri.path != '/' + _secret + '/media') {
+          item == null ||
+          !identical(_client._items[item.id], item)) {
         await _finish(downstream, 404);
         return;
       }
@@ -597,7 +685,7 @@ class SharedLibraryPlayback {
           ? null
           : _ByteRange.parse(headers.single, item.size);
       if (headers != null && range == null) {
-        await _finish(downstream, 416, range: true);
+        await _finish(downstream, 416, rangeSize: item.size);
         return;
       }
       if (_mediaClients.length >= 6) {
@@ -663,7 +751,7 @@ class SharedLibraryPlayback {
           await _finish(
             downstream,
             remoteResponse.statusCode,
-            range: remoteResponse.statusCode == 416,
+            rangeSize: remoteResponse.statusCode == 416 ? item.size : null,
           );
           return;
         }

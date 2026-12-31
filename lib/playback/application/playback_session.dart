@@ -47,6 +47,7 @@ class PlaybackSession extends ChangeNotifier {
       if (_progress != null) playNext();
     };
     controller.onHlsAdFilterChanged = _reloadHlsFilter;
+    controller.hlsAdFilterCapability = () => content.isAdapter;
     controller.core.addListener(_onCoreChanged);
   }
 
@@ -150,6 +151,7 @@ class PlaybackSession extends ChangeNotifier {
     contentFilter.removeListener(_onContentFilterChanged);
     _operation.cancel();
     controller.onHlsAdFilterChanged = null;
+    controller.hlsAdFilterCapability = null;
     controller.core.removeListener(_onCoreChanged);
     _emby?.detach();
     controller.onCompleted = null;
@@ -396,8 +398,8 @@ class PlaybackSession extends ChangeNotifier {
 
   String _sourceVideoIdentity(Uri? uri) {
     if (content.isSharedSource) {
-      final identity = content.data['sharedIdentity'];
-      return identity is String ? 'shared:' + identity : 'shared';
+      final identity = SharedHistoryStore.requestIdentity(content.request);
+      return identity != null ? 'shared:' + identity : 'shared';
     }
 
     final emby = _emby;
@@ -474,10 +476,15 @@ class PlaybackSession extends ChangeNotifier {
           final episodeNumber = content.currentBgmEpisodeSort;
           final start =
               resumeAt ??
-              _emby?.start ??
+              _emby?.initialStart(
+                controller.preferences.value.rememberLastPosition,
+              ) ??
               (controller.preferences.value.rememberLastPosition
                   ? content.isSharedSource
-                        ? const SharedHistoryStore().resumeFor(content.request)
+                        ? const SharedHistoryStore().resumeFor(
+                            content.request,
+                            honorStartOver: !hasOpenedMedia,
+                          )
                         : content.history.getResumePosition(
                             videoKey: content.videoKey,
                             request: content.request,
@@ -489,7 +496,10 @@ class PlaybackSession extends ChangeNotifier {
           final resumeCandidate =
               resumeAt == null &&
                   !content.isSharedSource &&
-                  controller.preferences.value.rememberLastPosition
+                  (_emby?.shouldResume(
+                        controller.preferences.value.rememberLastPosition,
+                      ) ??
+                      controller.preferences.value.rememberLastPosition)
               ? (_emby != null
                     ? _emby!.crossResume
                     : content.history.crossSourceResume(

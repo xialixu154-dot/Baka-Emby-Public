@@ -179,18 +179,31 @@ class _MediaLibraryPageState extends State<MediaLibraryPage> {
             : ValueListenableBuilder<Box>(
                 valueListenable: box.listenable(),
                 builder: (context, box, _) {
-                  if (box.isEmpty) return _buildEmptyState(Theme.of(context));
+                  // This box also stores non-config metadata, such as the
+                  // selected film source. Never treat it as a storage row.
+                  final configs = <(int, StorageConfig)>[];
+                  for (final key in box.keys.whereType<int>()) {
+                    try {
+                      final value = box.get(key);
+                      if (value is Map) {
+                        configs.add((key, StorageConfig.fromJson(value)));
+                      }
+                    } catch (_) {
+                      // Keep unreadable records on disk; do not let one bad
+                      // configuration block access to other saved sources.
+                    }
+                  }
+                  if (configs.isEmpty) {
+                    return _buildEmptyState(Theme.of(context));
+                  }
                   return ListView.builder(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 12,
                       vertical: 8,
                     ),
-                    itemCount: box.length,
+                    itemCount: configs.length,
                     itemBuilder: (context, index) {
-                      final key = box.keyAt(index) as int;
-                      final config = StorageConfig.fromJson(
-                        box.get(key) as Map,
-                      );
+                      final (key, config) = configs[index];
                       return _StorageTile(
                         config: config,
                         onTap: () => _open(config),

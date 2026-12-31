@@ -27,6 +27,98 @@ PlaybackRequest request(
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   test(
+    'switched shared episode saves and resumes its own revision identity',
+    () async {
+      final dir = await Directory.systemTemp.createTemp(
+        'shared-episode-history-',
+      );
+      Hive.init(dir.path);
+      final box = await Hive.openBox<List>(AppStorage.playHistoryBoxName);
+      final a = List.filled(64, 'a').join(), b = List.filled(64, 'b').join();
+      final request = PlaybackRequest(
+        source: '_shared',
+        episodeIndex: 1,
+        episodes: const [
+          PlaybackEpisode(
+            title: '季 1 · 第 9 集',
+            lines: ['http://127.0.0.1:12345/capA/media'],
+          ),
+          PlaybackEpisode(
+            title: '季 2 · 第 1 集',
+            lines: ['http://127.0.0.1:12345/capB/media'],
+          ),
+        ],
+        metadata: {
+          'sharedIdentity': b,
+          'sharedStartOver': true,
+          'title': 'original title',
+          'episodeTitle': '第 1 集',
+          'sharedEpisodeHistory': [
+            {
+              'identity': a,
+              'title': 'actual title A',
+              'episode': '季 1 · 第 9 集',
+            },
+            {
+              'identity': b,
+              'title': 'actual title B',
+              'episode': '季 2 · 第 1 集',
+            },
+          ],
+        },
+      );
+      const history = SharedHistoryStore();
+      try {
+        await history.record(
+          request,
+          const Duration(minutes: 2),
+          const Duration(minutes: 20),
+          rememberPosition: true,
+        );
+        expect(history.resumeFor(request), Duration.zero);
+        expect(
+          history.resumeFor(request, honorStartOver: false),
+          const Duration(minutes: 2),
+        );
+        request.select(0);
+        await history.record(
+          request,
+          const Duration(minutes: 3),
+          const Duration(minutes: 20),
+          rememberPosition: true,
+        );
+        expect(history.resumeFor(request), const Duration(minutes: 3));
+        expect(history.find(a)?.title, 'actual title A');
+        expect(history.find(a)?.episode, '季 1 · 第 9 集');
+        expect(history.find(b)?.positionMs, 120000);
+        expect(history.find(b)?.episode, '季 2 · 第 1 集');
+        expect(
+          box.get(SharedHistoryStore.watchKey).toString(),
+          isNot(contains('capA')),
+        );
+        expect(
+          box.get(SharedHistoryStore.watchKey).toString(),
+          isNot(contains('capB')),
+        );
+        expect(
+          SharedHistoryStore.requestIdentity(
+            request.copyWith(
+              metadataUpdates: {
+                'sharedEpisodeHistory': [
+                  {'identity': b},
+                ],
+              },
+            ),
+          ),
+          isNull,
+        );
+      } finally {
+        await Hive.close();
+        await dir.delete(recursive: true);
+      }
+    },
+  );
+  test(
     'local shared history stores only safe labels and session hash, never capability URL',
     () async {
       final dir = await Directory.systemTemp.createTemp('shared-history-test');

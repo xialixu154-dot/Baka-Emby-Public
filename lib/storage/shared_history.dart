@@ -112,9 +112,33 @@ class SharedHistoryStore {
   SharedWatchRecord? find(String id) =>
       watches.where((r) => r.identity == id).firstOrNull;
 
+  static Map? _episodeHistory(PlaybackRequest request) {
+    final rows = request.metadata['sharedEpisodeHistory'];
+    final index = request.selection.episodeIndex;
+    if (rows is List &&
+        rows.length == request.episodes.length &&
+        index >= 0 &&
+        index < rows.length &&
+        rows[index] is Map) {
+      return rows[index] as Map;
+    }
+    // Compatibility with single-entry playback requests from previous builds.
+    // A multi-entry request without an exact identity is never saved.
+    if (!request.metadata.containsKey('sharedEpisodeHistory') &&
+        request.episodes.length == 1) {
+      return {
+        'identity': request.metadata['sharedIdentity'],
+        'title': request.metadata['title'],
+        'episode': request.metadata['episodeTitle'],
+      };
+    }
+    return null;
+  }
+
   static String? requestIdentity(PlaybackRequest request) {
-    if (request.source != '_shared' || !_id(request.metadata['sharedIdentity']))
-      return null;
+    if (request.source != '_shared') return null;
+    final identity = _episodeHistory(request)?['identity'];
+    if (!_id(identity)) return null;
     final line = request
         .episodeAt(request.selection.episodeIndex)
         ?.lineAt(request.selection.lineIndex);
@@ -129,12 +153,15 @@ class SharedHistoryStore {
         uri.hasQuery ||
         uri.hasFragment)
       return null;
-    return request.metadata['sharedIdentity'] as String;
+    return identity as String;
   }
 
-  Duration resumeFor(PlaybackRequest request) {
+  Duration resumeFor(PlaybackRequest request, {bool honorStartOver = true}) {
     final id = requestIdentity(request);
-    if (id == null || request.metadata['sharedStartOver'] == true)
+    if (id == null ||
+        (honorStartOver &&
+            request.metadata['sharedStartOver'] == true &&
+            id == request.metadata['sharedIdentity']))
       return Duration.zero;
     final row = find(id);
     if (row == null ||
@@ -151,8 +178,9 @@ class SharedHistoryStore {
     required bool rememberPosition,
   }) async {
     final id = requestIdentity(request);
-    final title = _label(request.metadata['title'], 512);
-    final rawEpisode = request.metadata['episodeTitle'];
+    final episodeHistory = _episodeHistory(request);
+    final title = _label(episodeHistory?['title'], 512);
+    final rawEpisode = episodeHistory?['episode'];
     final episode = rawEpisode == null || rawEpisode == ''
         ? ''
         : _label(rawEpisode, 256);

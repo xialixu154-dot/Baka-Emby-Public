@@ -70,12 +70,8 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
   final _sharedSearch = TextEditingController();
   final _sharedHistory = const SharedHistoryStore();
   String _sharedQuery = '';
-  List<guest.SharedLibraryItem> _sharedGroup(guest.SharedLibraryItem item) => {
-    if (item.group == null) item.id: item,
-    if (item.group != null)
-      for (final other in _items)
-        if (other.group == item.group) other.id: other,
-  }.values.toList();
+  List<guest.SharedLibraryItem> _sharedGroup(guest.SharedLibraryItem item) =>
+      guest.sharedEpisodeGroup(item, _items);
   List<guest.SharedLibraryItem> _sharedVisible() {
     final q = _sharedQuery.trim().toLowerCase(), seen = <String>{};
     return _items
@@ -118,15 +114,6 @@ class _OfflineSharePageState extends State<OfflineSharePage> {
       unawaited(_recordSharedSearch(_sharedQuery));
     final current = _client;
     final entries = _sharedGroup(item);
-    entries.sort((a, b) {
-      final season = (a.season ?? 0).compareTo(b.season ?? 0);
-      if (season != 0) return season;
-      final n = RegExp(r'第\s*(\d+)\s*集');
-      final x = int.tryParse(n.firstMatch(a.episode)?.group(1) ?? '');
-      final y = int.tryParse(n.firstMatch(b.episode)?.group(1) ?? '');
-      if (x != null && y != null && x != y) return x.compareTo(y);
-      return a.episode.compareTo(b.episode);
-    });
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => SharedLibraryDetailPage(

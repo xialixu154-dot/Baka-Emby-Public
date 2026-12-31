@@ -323,13 +323,31 @@ class _EpisodeListDialogState extends State<_EpisodeListDialog> {
             value: _season ?? -1,
             isExpanded: true,
             dropdownColor: widget.isFullScreen ? Colors.black87 : null,
-            style: TextStyle(color: textColor ?? Theme.of(context).colorScheme.onSurface),
+            style: TextStyle(
+              color: textColor ?? Theme.of(context).colorScheme.onSurface,
+            ),
             items: [
               const DropdownMenuItem<int>(value: -1, child: Text('全部季')),
-              for (final season in (_episodeSeasons!.toSet().toList()..sort()))
-                DropdownMenuItem<int>(value: season, child: Text(season == 0 ? '特别篇' : '第 $season 季')),
+              for (final season
+                  in (_episodeSeasons!.toSet().toList()..sort(
+                    (a, b) =>
+                        (a == -2 ? 10000 : a).compareTo(b == -2 ? 10000 : b),
+                  )))
+                DropdownMenuItem<int>(
+                  value: season,
+                  child: Text(
+                    season == -2
+                        ? '季数未知'
+                        : season == 0
+                        ? '特别篇'
+                        : '第 $season 季',
+                  ),
+                ),
             ],
-            onChanged: (season) => setState(() { _season = season == -1 ? null : season; _applyFilter(); }),
+            onChanged: (season) => setState(() {
+              _season = season == -1 ? null : season;
+              _applyFilter();
+            }),
           ),
         if (showSearch) ...[
           _buildSearchField(textColor),

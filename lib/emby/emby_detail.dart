@@ -78,6 +78,7 @@ class _DetailState extends State<_Detail> {
           ? 0
           : resumePosition(item, source, widget.library.history.get(item.id)),
       allowCrossResume: !restart,
+      explicitResume: !restart && resume > 0,
     );
     if (mounted) setState(() => busy = false);
   }
@@ -353,7 +354,16 @@ class _SeriesDetailState extends State<_SeriesDetail> {
     if (item == null || busy) return;
     setState(() => busy = true);
     try {
-      await widget.library._open(item, direct: true, series: widget.item);
+      final saved = widget.library.history.get(item.id);
+      await widget.library._open(
+        item,
+        direct: true,
+        series: widget.item,
+        explicitResume:
+            saved != null &&
+            saved['done'] != true &&
+            (saved['position'] is int && (saved['position'] as int) > 0),
+      );
     } finally {
       if (mounted) setState(() => busy = false);
     }
@@ -471,9 +481,16 @@ class _SeriesDetailState extends State<_SeriesDetail> {
 }
 
 class _EmbyEpisodeSheet extends StatefulWidget {
-  const _EmbyEpisodeSheet(this.series, this.library, {this.batch = false, this.currentId});
+  const _EmbyEpisodeSheet(
+    this.series,
+    this.library, {
+    this.batch = false,
+    this.currentId,
+    this.onExplicitResume,
+  });
   final bool batch;
   final String? currentId;
+  final VoidCallback? onExplicitResume;
   final EmbyItem series;
   final _LibraryState library;
   @override
@@ -607,7 +624,10 @@ class _EmbyEpisodeSheetState extends State<_EmbyEpisodeSheet> {
             ListTile(
               title: Text('继续观看 · ${resume.label}'),
               leading: const Icon(Icons.history),
-              onTap: () => Navigator.pop(context, resume),
+              onTap: () {
+                widget.onExplicitResume?.call();
+                Navigator.pop(context, resume);
+              },
             ),
           if (error != null)
             ListTile(
@@ -647,7 +667,9 @@ class _EmbyEpisodeSheetState extends State<_EmbyEpisodeSheet> {
                   title: Text(item.label),
                   trailing: item.folder
                       ? const Icon(Icons.chevron_right)
-                      : item.id == widget.currentId ? const Icon(Icons.check) : null,
+                      : item.id == widget.currentId
+                      ? const Icon(Icons.check)
+                      : null,
                   selected: item.id == widget.currentId,
                   onTap: busy
                       ? null

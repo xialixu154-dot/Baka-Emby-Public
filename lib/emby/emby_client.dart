@@ -160,24 +160,30 @@ class EmbySource {
 
 // Session-local pagination over the server-authorized top level views.
 class _ScopedCatalog {
-  _ScopedCatalog(this.account, this.term, List<EmbyItem> authorized)
-    : views = authorized
+  _ScopedCatalog(
+    this.account,
+    this.term,
+    this.itemTypes,
+    List<EmbyItem> authorized,
+  ) : views = authorized
           .map((v) => v.id)
           .where((id) => id.isNotEmpty)
           .toSet()
           .toList();
   final EmbyAccount account;
   final String? term;
+  final String itemTypes;
   final List<String> views;
   final seen = <String>{}, viewSeen = <String>{};
   int view = 0, offset = 0, emitted = 0;
   bool busy = false;
-  bool matches(EmbyAccount a, String? search, int start) =>
+  bool matches(EmbyAccount a, String? search, String types, int start) =>
       a.server == account.server &&
       a.user == account.user &&
       a.token == account.token &&
       a.device == account.device &&
       search == term &&
+      types == itemTypes &&
       start == emitted;
 }
 
@@ -411,7 +417,13 @@ class EmbyClient {
     EmbyAccount account, {
     int start = 0,
     String? searchTerm,
+    String? itemType,
   }) async {
+    // Limit only to the two documented media types; authorized view scope stays intact.
+    if (itemType != null && itemType != 'Movie' && itemType != 'Series') {
+      throw const EmbyError('不支持的影片分类。');
+    }
+    final itemTypes = itemType ?? 'Movie,Series';
     if (account.server != server || account.device != device || start < 0) {
       throw const EmbyError('片库会话与当前服务器不一致，请重新打开片库。');
     }
@@ -420,14 +432,15 @@ class EmbyClient {
       final generation = ++_catalogGeneration;
       _catalog = null;
       final views = await library(account);
-      cursor = _ScopedCatalog(account, searchTerm, views);
+      cursor = _ScopedCatalog(account, searchTerm, itemTypes, views);
       if (generation != _catalogGeneration) {
         throw const EmbyError('片库已切换。');
       }
       _catalog = cursor;
     } else {
       final existing = _catalog;
-      if (existing == null || !existing.matches(account, searchTerm, start)) {
+      if (existing == null ||
+          !existing.matches(account, searchTerm, itemTypes, start)) {
         throw const EmbyError('片库列表已更新，请刷新后继续浏览。');
       }
       cursor = existing;
@@ -449,7 +462,7 @@ class EmbyClient {
             ['Users', account.user, 'Items'],
             {
               'ParentId': folder,
-              'IncludeItemTypes': 'Movie,Series',
+              'IncludeItemTypes': cursor.itemTypes,
               'EnableUserData': 'true',
               'Fields': EmbySdkContract.homeCatalogFields,
               'Recursive': 'true',

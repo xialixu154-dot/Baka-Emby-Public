@@ -259,6 +259,47 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
+    testWidgets('shared player picker keeps exact season order and unknown season distinct', (tester) async {
+      final content = PlaybackContent(
+        request: PlaybackRequest(
+          source: '_shared', episodeIndex: 1,
+          episodes: const [
+            PlaybackEpisode(title: '季 1 · 第 9 集', lines: ['http://127.0.0.1:1234/capA/media']),
+            PlaybackEpisode(title: '季 2 · 第 1 集', lines: ['http://127.0.0.1:1234/capB/media']),
+            PlaybackEpisode(title: '季数未知 · 特别节目', lines: ['http://127.0.0.1:1234/capC/media']),
+          ],
+          metadata: const {'episodeSeries': true, 'episodeSeasons': [1, 2, -2]},
+        ),
+        sources: sourceRepository, collections: collections, history: historyRepository,
+      );
+      addTearDown(content.dispose);
+      expect(content.nextEpisodeIndex(), 2);
+      expect(content.previousEpisodeIndex(), 0);
+      int? selected;
+      await tester.pumpWidget(MaterialApp(home: Scaffold(body: Builder(builder: (context) =>
+        TextButton(onPressed: () async {
+          selected = await showEpisodeListDialog(context: context, content: content, isFullScreen: true);
+        }, child: const Text('打开共享选集'))))));
+      await tester.tap(find.text('打开共享选集'));
+      await tester.pumpAndSettle();
+      expect(find.text('季 2 · 第 1 集'), findsOneWidget);
+      expect(find.text('季 1 · 第 9 集'), findsNothing);
+      expect(find.byIcon(Icons.download_rounded), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('player-episode-season')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('季数未知').last);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('季数未知 · 特别节目'));
+      await tester.pumpAndSettle();
+      expect(selected, 2);
+      content.request.select(selected!);
+      expect(content.localFilePath, 'http://127.0.0.1:1234/capC/media');
+      expect(content.nextEpisodeIndex(), isNull);
+      expect(content.previousEpisodeIndex(), 1);
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     test('追番先回显，旧读取不覆盖新状态，取消失败恢复已保存的记录', () async {
       final repo = _PendingCollections();
       final content = PlaybackContent(

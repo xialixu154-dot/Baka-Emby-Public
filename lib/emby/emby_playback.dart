@@ -25,6 +25,7 @@ class EmbyPlayback {
     this.start,
     this.notice, {
     this.crossResume,
+    this.explicitResume = false,
   });
   final EmbyAccount account;
   final EmbyItem item;
@@ -32,6 +33,11 @@ class EmbyPlayback {
   final EmbyHistory history;
   Duration start;
   final CrossSourceResume? crossResume;
+  final bool explicitResume;
+  bool shouldResume(bool rememberPosition) =>
+      explicitResume || rememberPosition;
+  Duration initialStart(bool rememberPosition) =>
+      shouldResume(rememberPosition) ? start : Duration.zero;
   void setEffectiveStart(Duration position) => start = position;
   final void Function(String) notice;
   late final _client = EmbyClient(account.server, account.device);

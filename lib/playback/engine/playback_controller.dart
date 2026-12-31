@@ -1111,6 +1111,10 @@ class PlaybackController {
   }) async {
     if (_disposed) return;
     final previous = preferences.value;
+    if (!supportsHlsAdFiltering && next.filterHlsAds != previous.filterHlsAds) {
+      // A direct source cannot reload through the adapter HLS filter.
+      next = next.copyWith(filterHlsAds: previous.filterHlsAds);
+    }
     final hwdec = PlaybackSettingsService.normalizeHwdecMode(next.hwdecMode);
     if (hwdec != next.hwdecMode) next = next.copyWith(hwdecMode: hwdec);
     if (Platform.isAndroid) {
@@ -1181,6 +1185,10 @@ class PlaybackController {
 
   /// 切换去广告时由播放会话重新准备当前媒体。
   Future<void> Function(bool enabled)? onHlsAdFilterChanged;
+
+  /// Evaluated against the current source, including automatic source matching.
+  bool Function()? hlsAdFilterCapability;
+  bool get supportsHlsAdFiltering => hlsAdFilterCapability?.call() ?? false;
 
   Future<bool> toggleVideoEnhancement() async {
     final current = preferences.value;

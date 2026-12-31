@@ -229,14 +229,16 @@ class _TvSettingsPanelState extends State<TvSettingsPanel> {
                     '查看与校正区间',
                     onPressed: () => SkipSegmentsPanel.show(context, _ctrl),
                   ),
-                  _toggle(
-                    Icons.filter_alt,
-                    'HLS 视频去广告',
-                    _ctrl.preferences,
-                    (s) => s.filterHlsAds,
-                    (s, next) =>
-                        _ctrl.updatePreferences(s.copyWith(filterHlsAds: next)),
-                  ),
+                  if (_ctrl.supportsHlsAdFiltering)
+                    _toggle(
+                      Icons.filter_alt,
+                      'HLS 视频去广告',
+                      _ctrl.preferences,
+                      (s) => s.filterHlsAds,
+                      (s, next) => _ctrl.updatePreferences(
+                        s.copyWith(filterHlsAds: next),
+                      ),
+                    ),
                   _choice(
                     Icons.memory_rounded,
                     '硬件解码',

@@ -15,6 +15,7 @@ class _BatchClient extends EmbyClient {
     EmbyAccount account, {
     int start = 0,
     String? searchTerm,
+    String? itemType,
   }) async => [
     EmbyItem({'Id': 'series', 'Type': 'Series', 'Name': '测试剧集'}),
   ];

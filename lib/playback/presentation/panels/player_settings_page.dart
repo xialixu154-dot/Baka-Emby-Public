@@ -260,11 +260,12 @@ class PlayerSettingsPage extends StatelessWidget {
           PanelSettingsGroup(
             separated: true,
             children: [
-              toggle(
-                'HLS 视频去广告',
-                p.filterHlsAds,
-                (v) => p.copyWith(filterHlsAds: v),
-              ),
+              if (controller.supportsHlsAdFiltering)
+                toggle(
+                  'HLS 视频去广告',
+                  p.filterHlsAds,
+                  (v) => p.copyWith(filterHlsAds: v),
+                ),
               if (Platform.isAndroid)
                 _SourceColorControls(controller: controller)
               else

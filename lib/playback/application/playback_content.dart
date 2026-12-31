@@ -100,8 +100,15 @@ class PlaybackContent {
   /// 源分集标题里的集号。
   EpisodeNumbering get episodeNumbering => request.numbering;
 
-  int? nextEpisodeIndex() => episodeNumbering.nextIndex(currPlayIndex);
-  int? previousEpisodeIndex() => episodeNumbering.previousIndex(currPlayIndex);
+  // A shared catalog is already ordered by the authenticated host group,
+  // season and explicit episode labels. Episode numbers can repeat between
+  // seasons; never reorder this direct catalog by a guessed title number.
+  int? nextEpisodeIndex() => isSharedSource
+      ? (currPlayIndex + 1 < videoList.length ? currPlayIndex + 1 : null)
+      : episodeNumbering.nextIndex(currPlayIndex);
+  int? previousEpisodeIndex() => isSharedSource
+      ? (currPlayIndex > 0 ? currPlayIndex - 1 : null)
+      : episodeNumbering.previousIndex(currPlayIndex);
 
   /// 当前集在 Bangumi 分集列表里的 `sort`，用于单集标记；对不上时为 null。
   int? get currentBgmEpisodeSort => bgmEpisodeSortAt(currPlayIndex);

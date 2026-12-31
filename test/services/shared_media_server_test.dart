@@ -8,6 +8,7 @@ import 'package:baka/services/shared_media/shared_media_server.dart';
 import 'package:baka/services/offline_share/offline_shared_transfer.dart';
 import 'package:baka/services/download/download_bandwidth_governor.dart';
 import 'package:baka/sharing/shared_library_client.dart' as guest;
+import 'package:baka/storage/shared_history.dart';
 import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:path/path.dart' as p;
@@ -187,6 +188,144 @@ void main() {
     expect(remote[2].group, isNot(remote[0].group));
     expect(remote[3].group, isNull);
   });
+
+  test(
+    'shared player switches exact authorized season episodes through one lease',
+    () async {
+      var stillAllowed = true;
+      final files = <File>[];
+      for (var i = 0; i < 6; i++) {
+        files.add(
+          await File(
+            p.join(root.path, 'shared-episode-$i.mp4'),
+          ).writeAsBytes([i, 0x22, 0x33, 0x44]),
+        );
+      }
+      SharedLibraryItem row(
+        int n,
+        String? group,
+        int? season,
+        String? episode,
+        bool Function() permitted,
+      ) => SharedLibraryItem(
+        filePath: files[n].path,
+        title: 'Identical display title',
+        filename: p.basename(files[n].path),
+        groupKey: group,
+        season: season,
+        episode: episode,
+        isStillAuthorized: permitted,
+      );
+      final server = await start(root, [
+        row(0, 'source-secret-a', 2, '第 1 集', () => true),
+        row(1, 'source-secret-a', 1, '第 9 集', () => stillAllowed),
+        row(2, 'source-secret-b', 1, '第 9 集', () => true),
+        row(3, null, null, null, () => true),
+        row(4, 'source-secret-a', null, '未知季特别节目', () => true),
+        row(5, 'source-secret-a', 1, '第 10 集', () => false),
+      ], resumeKey: List.filled(32, 7));
+      addTearDown(server.stop);
+      final pair = server.pairing;
+      final client = guest.SharedLibraryClient(
+        guest.SharedLibraryPairing.fromJson(
+          pair.toJson(),
+          allowLoopbackForTesting: true,
+        ),
+      );
+      addTearDown(client.close);
+      final catalog = await client.list();
+      expect(catalog.length, 5);
+      final selected = catalog.firstWhere(
+        (e) => e.filename == 'shared-episode-0.mp4',
+      );
+      final prior = catalog.firstWhere(
+        (e) => e.filename == 'shared-episode-1.mp4',
+      );
+      final special = catalog.firstWhere(
+        (e) => e.filename == 'shared-episode-4.mp4',
+      );
+      final unrelated = catalog.firstWhere(
+        (e) => e.filename == 'shared-episode-2.mp4',
+      );
+      final movie = catalog.firstWhere(
+        (e) => e.filename == 'shared-episode-3.mp4',
+      );
+      final lease = await client.open(selected);
+      addTearDown(lease.close);
+      final playback = lease.request;
+      expect(playback.source, '_shared');
+      expect(playback.metadata['episodeSeries'], true);
+      expect(playback.episodes.map((e) => e.title), [
+        '季 1 · 第 9 集',
+        '季 2 · 第 1 集',
+        '季数未知 · 未知季特别节目',
+      ]);
+      expect(playback.metadata['episodeSeasons'], [1, 2, -2]);
+      expect(playback.selection.episodeIndex, 1);
+      expect(playback.episodeAt(1)!.lineAt(1), lease.url);
+      final urls = playback.episodes.map((e) => e.lineAt(1)!).toList();
+      expect(urls.toSet().length, 3);
+      for (final url in urls) {
+        expect(Uri.parse(url).host, '127.0.0.1');
+        expect(Uri.parse(url).port, Uri.parse(lease.url).port);
+        expect(url, isNot(contains(pair.token)));
+        for (final entry in catalog) expect(url, isNot(contains(entry.id)));
+      }
+      expect(jsonEncode(playback.metadata), isNot(contains(pair.token)));
+      expect(jsonEncode(playback.metadata), isNot(contains(prior.id)));
+      expect(jsonEncode(playback.metadata), isNot(contains(unrelated.id)));
+      final player = HttpClient()..findProxy = (_) => 'DIRECT';
+      addTearDown(() => player.close(force: true));
+      Future<(int, List<int>)> pull(String url, {String? range}) async {
+        final req = await player.getUrl(Uri.parse(url));
+        if (range != null) req.headers.set('range', range);
+        final res = await req.close();
+        return (res.statusCode, await read(res));
+      }
+
+      expect(
+        SharedHistoryStore.requestIdentity(playback),
+        guest.sharedHistoryIdentity(client, selected),
+      );
+      playback.select(0);
+      expect(
+        SharedHistoryStore.requestIdentity(playback),
+        guest.sharedHistoryIdentity(client, prior),
+      );
+      final first = await pull(urls[0]);
+      expect(first.$1, 200);
+      expect(first.$2, [1, 0x22, 0x33, 0x44]);
+      playback.select(2);
+      expect(
+        SharedHistoryStore.requestIdentity(playback),
+        guest.sharedHistoryIdentity(client, special),
+      );
+      final tail = await pull(urls[2], range: 'bytes=1-2');
+      expect(tail.$1, 206);
+      expect(tail.$2, [0x22, 0x33]);
+      playback.select(1);
+      final back = await pull(urls[1]);
+      expect(back.$1, 200);
+      expect(back.$2, [0, 0x22, 0x33, 0x44]);
+      expect(
+        SharedHistoryStore.requestIdentity(playback),
+        guest.sharedHistoryIdentity(client, selected),
+      );
+      final forged = Uri.parse(
+        lease.url,
+      ).replace(path: '/${unrelated.id}/media');
+      expect((await pull(forged.toString())).$1, 404);
+      stillAllowed = false;
+      expect((await pull(urls[0])).$1, 404); // host revalidates the download
+      expect((await pull(urls[1])).$1, 200);
+      final single = await client.open(movie);
+      addTearDown(single.close);
+      expect(single.request.episodes.length, 1);
+      expect(single.request.metadata['episodeSeries'], false);
+      await lease.close();
+      await expectLater(pull(urls[2]), throwsA(anything));
+    },
+  );
 
   test('retry only address-not-ready, cancel and bound retries', () async {
     final delays = <Duration>[];

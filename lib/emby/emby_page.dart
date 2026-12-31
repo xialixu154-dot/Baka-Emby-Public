@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -68,6 +69,12 @@ class EmbyPage extends StatefulWidget {
 class EmbyPageState extends State<EmbyPage> {
   static const _storage = FlutterSecureStorage();
   static const _key = 'emby.accounts.v1';
+  // Home, media manager, and standalone settings can coexist in retained
+  // routes. Notify all of them after a successful, persisted account edit.
+  static final _accountUpdates = StreamController<List<EmbyAccount>>.broadcast(
+    sync: true,
+  );
+  StreamSubscription<List<EmbyAccount>>? _accountSubscription;
   late Future<List<EmbyAccount>> _accounts = _load();
   bool _saving = false;
   EmbyAccount? _selected;
@@ -75,6 +82,34 @@ class EmbyPageState extends State<EmbyPage> {
 
   EmbyAccount _activeAccount(List<EmbyAccount> rows) =>
       rows.contains(_selected) ? _selected! : rows.last;
+
+  @override
+  void initState() {
+    super.initState();
+    _accountSubscription = _accountUpdates.stream.listen((values) {
+      if (!mounted || _saving) return;
+      final previous = _selected;
+      setState(() {
+        _accounts = Future.value(values);
+        _selected = previous == null
+            ? null
+            : values
+                  .where(
+                    (a) =>
+                        a.server == previous.server &&
+                        a.user == previous.user &&
+                        a.device == previous.device,
+                  )
+                  .firstOrNull;
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _accountSubscription?.cancel();
+    super.dispose();
+  }
 
   Future<void> openSearch() async {
     if (_searchOpen || _saving) return;
@@ -130,6 +165,7 @@ class EmbyPageState extends State<EmbyPage> {
           _selected = selected;
         });
       }
+      _accountUpdates.add(List.unmodifiable(values));
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(
@@ -155,6 +191,80 @@ class EmbyPageState extends State<EmbyPage> {
       ),
       result,
     ], selected: result);
+  }
+
+  Future<void> _removeAccount(EmbyAccount target) async {
+    if (_saving) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除这台 Emby 服务器？'),
+        content: Text(
+          '${target.name} · ${target.server.authority}\n只移除本机保存的登录，不删除已下载影片或观看历史。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted || _saving) return;
+    final latest = await _accounts;
+    if (!mounted || _saving || !latest.contains(target)) return;
+    final active = _activeAccount(latest);
+    final remaining = latest.where((a) => a != target).toList();
+    await _save(
+      remaining,
+      selected: identical(active, target) ? remaining.lastOrNull : active,
+    );
+  }
+
+  Future<void> _manageServers(List<EmbyAccount> rows) async {
+    if (_saving) return;
+    final active = _activeAccount(rows);
+    final target = await showDialog<EmbyAccount>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('管理 Emby 服务器'),
+        content: SizedBox(
+          width: double.maxFinite,
+          height: (rows.length * 80.0).clamp(80.0, 320.0).toDouble(),
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              for (final account in rows)
+                ListTile(
+                  title: Text(account.name),
+                  subtitle: Text(account.server.authority),
+                  leading: Icon(
+                    identical(active, account)
+                        ? Icons.check_circle_outline
+                        : Icons.dns_outlined,
+                  ),
+                  trailing: IconButton(
+                    tooltip: '删除此服务器',
+                    icon: const Icon(Icons.delete_outline),
+                    onPressed: () => Navigator.pop(ctx, account),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+    if (target != null && mounted) await _removeAccount(target);
   }
 
   Widget _home(
@@ -227,6 +337,8 @@ class EmbyPageState extends State<EmbyPage> {
                 _add(rows);
               } else if (value == -2) {
                 _add(rows, row);
+              } else if (value == -3) {
+                _manageServers(rows);
               } else {
                 final account = rows[value];
                 _save([
@@ -245,6 +357,7 @@ class EmbyPageState extends State<EmbyPage> {
               const PopupMenuDivider(),
               const PopupMenuItem(value: -1, child: Text('添加服务器')),
               const PopupMenuItem(value: -2, child: Text('重新登录')),
+              const PopupMenuItem(value: -3, child: Text('管理 / 删除服务器')),
             ],
           ),
         ],
@@ -305,30 +418,11 @@ class EmbyPageState extends State<EmbyPage> {
                           await _add(rows, row);
                           return;
                         }
-                        final confirmed = await showDialog<bool>(
-                          context: context,
-                          builder: (ctx) => AlertDialog(
-                            title: const Text('移除这台 Emby 服务器？'),
-                            content: const Text('只清除本机保存的登录。'),
-                            actions: [
-                              TextButton(
-                                onPressed: () => Navigator.pop(ctx, false),
-                                child: const Text('取消'),
-                              ),
-                              FilledButton(
-                                onPressed: () => Navigator.pop(ctx, true),
-                                child: const Text('移除'),
-                              ),
-                            ],
-                          ),
-                        );
-                        if (confirmed == true && mounted) {
-                          await _save(rows.where((a) => a != row).toList());
-                        }
+                        await _removeAccount(row);
                       },
                       itemBuilder: (_) => const [
                         PopupMenuItem(value: true, child: Text('重新登录')),
-                        PopupMenuItem(value: false, child: Text('移除本机登录')),
+                        PopupMenuItem(value: false, child: Text('删除服务器登录')),
                       ],
                     ),
                   );
@@ -484,6 +578,9 @@ class _LibraryState extends State<_Library> {
   int _generation = 0;
   int _nextStart = 0;
   final _query = TextEditingController();
+  final _catalogScroll = ScrollController();
+  Timer? _autoPageTimer;
+  bool _pagingCheckScheduled = false;
   String _kind = 'all';
   MediaFacetFilter _facets = const MediaFacetFilter();
   bool get _canFilter => widget.inHome || widget.searchMode;
@@ -517,7 +614,10 @@ class _LibraryState extends State<_Library> {
         decades: decades,
       ),
     );
-    if (mounted && selected != null) setState(() => _facets = selected);
+    if (mounted && selected != null) {
+      if (_catalogScroll.hasClients) _catalogScroll.jumpTo(0);
+      setState(() => _facets = selected);
+    }
   }
 
   Widget _filterBar(int count) => Padding(
@@ -533,7 +633,7 @@ class _LibraryState extends State<_Library> {
             DropdownMenuItem(value: 'Series', child: Text('剧集')),
           ],
           onChanged: (value) {
-            if (value != null) setState(() => _kind = value);
+            if (value != null) _setKind(value);
           },
         ),
         const SizedBox(width: 6),
@@ -556,6 +656,24 @@ class _LibraryState extends State<_Library> {
     ),
   );
 
+  void _setKind(String next, {bool clearFacets = false}) {
+    if (next == _kind) {
+      if (clearFacets) setState(() => _facets = const MediaFacetFilter());
+      return;
+    }
+    _autoPageTimer?.cancel();
+    _autoPageTimer = null;
+    if (_catalogScroll.hasClients) _catalogScroll.jumpTo(0);
+    setState(() {
+      _kind = next;
+      if (clearFacets) _facets = const MediaFacetFilter();
+      _items.clear();
+      _nextStart = 0;
+      _more = false;
+    });
+    _load(replace: true);
+  }
+
   @override
   void initState() {
     super.initState();
@@ -567,6 +685,8 @@ class _LibraryState extends State<_Library> {
 
   @override
   void dispose() {
+    _autoPageTimer?.cancel();
+    _catalogScroll.dispose();
     _query.dispose();
     _client.close();
     super.dispose();
@@ -576,6 +696,9 @@ class _LibraryState extends State<_Library> {
     final term = value.trim();
     if (term.isEmpty) return;
     if (ready) history.submit(term);
+    _autoPageTimer?.cancel();
+    _autoPageTimer = null;
+    if (_catalogScroll.hasClients) _catalogScroll.jumpTo(0);
     FocusScope.of(context).unfocus();
     setState(() {
       _items.clear();
@@ -592,6 +715,8 @@ class _LibraryState extends State<_Library> {
         (widget.searchMode && _searchTerm == null)) {
       return;
     }
+    _autoPageTimer?.cancel();
+    _autoPageTimer = null;
     final generation = ++_generation;
     setState(() {
       _loading = true;
@@ -605,6 +730,7 @@ class _LibraryState extends State<_Library> {
               widget.account,
               start: start,
               searchTerm: _searchTerm,
+              itemType: _kind == 'all' ? null : _kind,
             )
           : await _client.library(
               widget.account,
@@ -710,7 +836,12 @@ class _LibraryState extends State<_Library> {
     );
   }
 
-  Future<void> _open(EmbyItem item, {bool? direct, EmbyItem? series}) async {
+  Future<void> _open(
+    EmbyItem item, {
+    bool? direct,
+    EmbyItem? series,
+    bool explicitResume = false,
+  }) async {
     if (_opening) return;
     if (item.folder) {
       if (item.type == 'Series') {
@@ -751,6 +882,7 @@ class _LibraryState extends State<_Library> {
           EmbySelection(source),
           resumePosition(item, source, saved),
           series: series,
+          explicitResume: explicitResume,
         );
       } else {
         await NavigationService.push<void>(
@@ -772,56 +904,97 @@ class _LibraryState extends State<_Library> {
     EmbySelection choice,
     int position, {
     bool allowCrossResume = true,
+    bool explicitResume = false,
     EmbyItem? series,
   }) async {
     // Use an actual parent identity from the authorized catalog, not title matching.
     final seriesId = item.raw['SeriesId'];
     final seriesName = item.raw['SeriesName'];
-    final parent = series ?? (item.type == 'Episode' && seriesId is String &&
-        seriesId.isNotEmpty ? EmbyItem({
-          'Id': seriesId, 'Name': seriesName is String ? seriesName : item.title,
-          'Type': 'Series',
-        }) : null);
+    final parent =
+        series ??
+        (item.type == 'Episode' && seriesId is String && seriesId.isNotEmpty
+            ? EmbyItem({
+                'Id': seriesId,
+                'Name': seriesName is String ? seriesName : item.title,
+                'Type': 'Series',
+              })
+            : null);
     final account = widget.account;
-    var current = (item: item, choice: choice, position: position);
+    var current = (
+      item: item,
+      choice: choice,
+      position: position,
+      explicitResume: explicitResume,
+    );
     var crossResume = allowCrossResume;
     while (mounted && identical(account, widget.account)) {
-      final next = await _playOne(current.item, current.choice, current.position,
-          allowCrossResume: crossResume, series: parent);
+      final next = await _playOne(
+        current.item,
+        current.choice,
+        current.position,
+        allowCrossResume: crossResume,
+        series: parent,
+        explicitResume: current.explicitResume,
+      );
       if (next == null) break;
       current = next;
       crossResume = true;
     }
   }
 
-  Future<({EmbyItem item, EmbySelection choice, int position})?> _playOne(
+  Future<
+    ({EmbyItem item, EmbySelection choice, int position, bool explicitResume})?
+  >
+  _playOne(
     EmbyItem item,
     EmbySelection choice,
     int position, {
     required bool allowCrossResume,
+    required bool explicitResume,
     required EmbyItem? series,
   }) async {
     final account = widget.account;
-    ({EmbyItem item, EmbySelection choice, int position})? next;
+    ({EmbyItem item, EmbySelection choice, int position, bool explicitResume})?
+    next;
     Future<bool> pick(BuildContext playerContext) async {
-      if (series == null || !mounted || !identical(account, widget.account)) return false;
+      if (series == null || !mounted || !identical(account, widget.account))
+        return false;
+      var selectedExplicitResume = false;
       final selected = await showModalBottomSheet<EmbyItem>(
         context: playerContext,
         isScrollControlled: true,
         useSafeArea: true,
-        builder: (_) => _EmbyEpisodeSheet(series, this, currentId: item.id),
+        builder: (_) => _EmbyEpisodeSheet(
+          series,
+          this,
+          currentId: item.id,
+          onExplicitResume: () => selectedExplicitResume = true,
+        ),
       );
-      if (!playerContext.mounted || !mounted ||
-          !identical(account, widget.account) || selected == null ||
-          selected.id == item.id || selected.type != 'Episode') return false;
+      if (!playerContext.mounted ||
+          !mounted ||
+          !identical(account, widget.account) ||
+          selected == null ||
+          selected.id == item.id ||
+          selected.type != 'Episode')
+        return false;
       try {
         final sources = await _client.sources(account, selected);
-        if (!playerContext.mounted || !mounted || !identical(account, widget.account) ||
-            ModalRoute.of(playerContext)?.isCurrent != true) return false;
+        if (!playerContext.mounted ||
+            !mounted ||
+            !identical(account, widget.account) ||
+            ModalRoute.of(playerContext)?.isCurrent != true)
+          return false;
         final saved = history.get(selected.id);
-        final source = sources.where((s) => s.id == saved?['source']).firstOrNull ?? sources.first;
-        next = (item: selected, choice: EmbySelection(source),
-            position: resumePosition(selected, source, saved));
+        final source =
+            sources.where((s) => s.id == saved?['source']).firstOrNull ??
+            sources.first;
+        next = (
+          item: selected,
+          choice: EmbySelection(source),
+          position: resumePosition(selected, source, saved),
+          explicitResume: selectedExplicitResume,
+        );
         return true;
       } on EmbyError catch (e) {
         if (playerContext.mounted) _notice(e.message);
@@ -830,6 +1003,7 @@ class _LibraryState extends State<_Library> {
       }
       return false;
     }
+
     EmbyStream? stream;
     int? response;
     try {
@@ -872,6 +1046,7 @@ class _LibraryState extends State<_Library> {
               history,
               Duration(milliseconds: position),
               _record,
+              explicitResume: explicitResume,
               crossResume: allowCrossResume
                   ? history.crossResumeFor(item, choice.source)
                   : null,
@@ -1089,7 +1264,7 @@ class _LibraryState extends State<_Library> {
                             : '已播放 ${position ~/ 1000} 秒',
                       ),
                       onTap: () async {
-                        await _open(item, direct: !done);
+                        await _open(item, direct: !done, explicitResume: !done);
                         if (page.mounted) refresh(() {});
                       },
                       trailing: IconButton(
@@ -1111,6 +1286,7 @@ class _LibraryState extends State<_Library> {
   Widget episodes() {
     final resume = ready ? history.resumeEpisode(_items) : null;
     return ListView.builder(
+      controller: _catalogScroll,
       itemCount: _items.length + (_more ? 1 : 0) + (resume == null ? 0 : 1),
       itemBuilder: (_, i) {
         if (resume != null) {
@@ -1118,15 +1294,14 @@ class _LibraryState extends State<_Library> {
             return ListTile(
               leading: const Icon(Icons.play_circle_outline),
               title: Text('继续观看 · ${resume.label}'),
-              onTap: _opening ? null : () => _open(resume, direct: true),
+              onTap: _opening
+                  ? null
+                  : () => _open(resume, direct: true, explicitResume: true),
             );
           i--;
         }
         if (i == _items.length) {
-          return TextButton(
-            onPressed: _loading ? null : () => _load(more: true),
-            child: const Text('加载更多'),
-          );
+          return _pagingFooter();
         }
         final item = _items[i];
         return ListTile(
@@ -1173,26 +1348,60 @@ class _LibraryState extends State<_Library> {
     );
   }
 
+  bool get _canAutoPage =>
+      mounted &&
+      _more &&
+      !_loading &&
+      !_opening &&
+      _error == null &&
+      (!widget.searchMode ||
+          (_searchTerm != null && _query.text.trim() == _searchTerm)) &&
+      TickerMode.of(context) &&
+      (ModalRoute.of(context)?.isCurrent ?? true);
+
+  // A sparse filtered grid may never produce a scroll notification.
+  bool get _nearEnd {
+    if (!_catalogScroll.hasClients) return _visibleItems.isEmpty;
+    final position = _catalogScroll.position;
+    return position.hasContentDimensions && position.extentAfter < 400;
+  }
+
+  void _schedulePagingCheck() {
+    if (_pagingCheckScheduled) return;
+    _pagingCheckScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _pagingCheckScheduled = false;
+      if (mounted) _considerAutoPage();
+    });
+  }
+
+  void _considerAutoPage() {
+    if (!_canAutoPage || !_nearEnd || _autoPageTimer != null) return;
+    final generation = _generation;
+    // Pace sparse-filter requests; never have multiple automatic pages in flight.
+    _autoPageTimer = Timer(const Duration(milliseconds: 200), () {
+      _autoPageTimer = null;
+      if (mounted && generation == _generation && _canAutoPage && _nearEnd) {
+        _load(more: true);
+      }
+    });
+  }
+
+  Widget _pagingFooter() => Center(
+    child: _loading
+        ? const SizedBox.square(
+            dimension: 20,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          )
+        : Text(_error == null ? '滑动继续加载' : '加载失败，请重试'),
+  );
+
   bool _onCatalogScroll(ScrollNotification notification) {
-    if (!_filterActive &&
-        notification.depth == 0 &&
+    if (notification.depth == 0 &&
         notification.metrics.axis == Axis.vertical &&
         notification is ScrollUpdateNotification &&
-        notification.metrics.extentAfter < 400 &&
-        notification.metrics.pixels > 0 &&
-        _more &&
-        !_loading &&
-        !_opening &&
-        _error == null) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted &&
-            !_filterActive &&
-            _more &&
-            !_loading &&
-            !_opening &&
-            _error == null)
-          _load(more: true);
-      });
+        notification.metrics.extentAfter < 400) {
+      _schedulePagingCheck();
     }
     return false;
   }
@@ -1237,7 +1446,13 @@ class _LibraryState extends State<_Library> {
                         key: ValueKey('resume-${item.id}'),
                         item: item,
                         load: () => _client.poster(widget.account, item),
-                        open: _opening ? null : () => _open(item, direct: true),
+                        open: _opening
+                            ? null
+                            : () => _open(
+                                item,
+                                direct: true,
+                                explicitResume: true,
+                              ),
                       ),
                     ),
                     if (length > 0)
@@ -1256,9 +1471,11 @@ class _LibraryState extends State<_Library> {
 
   Widget _content() {
     final visible = _visibleItems;
+    _schedulePagingCheck();
     return Column(
       children: [
-        if (_canFilter && _items.isNotEmpty) _filterBar(visible.length),
+        if (_canFilter && (_items.isNotEmpty || _filterActive))
+          _filterBar(visible.length),
         if (widget.parent case final parent?
             when parent.type == 'Season' || parent.type == 'Series')
           cover(parent),
@@ -1322,7 +1539,11 @@ class _LibraryState extends State<_Library> {
                                       : _searchTerm == null
                                       ? '输入电影或剧集名称'
                                       : '没有找到匹配的影片')
-                                : (_error == null ? '这个片库没有媒体' : '无法载入片库'),
+                                : (_error != null
+                                      ? '无法载入片库'
+                                      : _filterActive
+                                      ? '没有符合条件的影片'
+                                      : '这个片库没有媒体'),
                           ),
                   )
                 : _filterActive && visible.isEmpty
@@ -1330,19 +1551,14 @@ class _LibraryState extends State<_Library> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        const Text('已加载的影片中暂无匹配项'),
-                        if (_more)
-                          TextButton(
-                            onPressed: _loading
-                                ? null
-                                : () => _load(more: true),
-                            child: const Text('加载更多'),
-                          ),
+                        if (_more && _error == null) ...[
+                          const CircularProgressIndicator(),
+                          const SizedBox(height: 12),
+                          const Text('正在继续查找符合条件的影片'),
+                        ] else
+                          const Text('已加载的影片中暂无匹配项'),
                         TextButton(
-                          onPressed: () => setState(() {
-                            _facets = const MediaFacetFilter();
-                            _kind = 'all';
-                          }),
+                          onPressed: () => _setKind('all', clearFacets: true),
                           child: const Text('重置筛选'),
                         ),
                       ],
@@ -1351,6 +1567,7 @@ class _LibraryState extends State<_Library> {
                 : _items.any((i) => i.type == 'Episode')
                 ? episodes()
                 : GridView.builder(
+                    controller: _catalogScroll,
                     padding: const EdgeInsets.all(12),
                     gridDelegate:
                         const SliverGridDelegateWithMaxCrossAxisExtent(
@@ -1362,14 +1579,7 @@ class _LibraryState extends State<_Library> {
                     itemCount: visible.length + (_more ? 1 : 0),
                     itemBuilder: (_, i) {
                       if (i == visible.length) {
-                        return Center(
-                          child: TextButton(
-                            onPressed: _loading || _opening
-                                ? null
-                                : () => _load(more: true),
-                            child: const Text('加载更多'),
-                          ),
-                        );
+                        return _pagingFooter();
                       }
                       final row = visible[i];
                       return Stack(

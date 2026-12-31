@@ -56,6 +56,7 @@ class _FixtureClient extends EmbyClient {
     EmbyAccount account, {
     int start = 0,
     String? searchTerm,
+    String? itemType,
   }) async {
     if (searchTerm != null) {
       searches.add(searchTerm);
@@ -90,6 +91,7 @@ class _SeriesFixtureClient extends _FixtureClient {
     EmbyAccount account, {
     int start = 0,
     String? searchTerm,
+    String? itemType,
   }) async => [
     EmbyItem({'Id': 'series-1', 'Name': '测试剧集', 'Type': 'Series'}),
   ];
@@ -133,6 +135,7 @@ class _FacetFixtureClient extends _FixtureClient {
     EmbyAccount account, {
     int start = 0,
     String? searchTerm,
+    String? itemType,
   }) async {
     calls++;
     return [
@@ -159,7 +162,7 @@ class _FacetFixtureClient extends _FixtureClient {
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
   testWidgets(
-    'Emby filter uses only loaded pages and does not trigger network pagination',
+    'Emby filter does not request extra pages after the catalog is exhausted',
     (tester) async {
       _FacetFixtureClient.calls = 0;
       FlutterSecureStorage.setMockInitialValues({
@@ -338,6 +341,142 @@ void main() {
   );
 
   testWidgets(
+    'home server manager removes only the chosen login and persists',
+    (tester) async {
+      final old = EmbyAccount(
+        Uri.parse('https://old.fixture.test'),
+        'old',
+        '旧服务器',
+        'old-token',
+        'device',
+      );
+      final keep = EmbyAccount(
+        Uri.parse('https://new.fixture.test'),
+        'keep',
+        '新服务器',
+        'keep-token',
+        'device',
+      );
+      FlutterSecureStorage.setMockInitialValues({
+        'emby.accounts.v1': jsonEncode([old.toJson(), keep.toJson()]),
+      });
+      const screen = MaterialApp(
+        home: Scaffold(
+          body: EmbyPage(inHome: true, clientFactory: _FixtureClient.new),
+        ),
+      );
+      await tester.pumpWidget(screen);
+      await tester.pumpAndSettle();
+      Future<void> manage() async {
+        await tester.tap(find.byTooltip('Emby 服务器'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('管理 / 删除服务器'));
+        await tester.pumpAndSettle();
+        expect(find.text('管理 Emby 服务器'), findsOneWidget);
+      }
+
+      await manage();
+      expect(find.byTooltip('删除此服务器'), findsNWidgets(2));
+      await tester.tap(find.byTooltip('删除此服务器').first);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('旧服务器 · old.fixture.test'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(
+        jsonDecode(
+          (await const FlutterSecureStorage().read(key: 'emby.accounts.v1'))!,
+        ),
+        hasLength(2),
+      );
+      await manage();
+      await tester.tap(find.byTooltip('删除此服务器').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '删除'));
+      await tester.pumpAndSettle();
+      final persisted =
+          jsonDecode(
+                (await const FlutterSecureStorage().read(
+                  key: 'emby.accounts.v1',
+                ))!,
+              )
+              as List;
+      expect(persisted, [keep.toJson()]);
+      expect(find.text('测试电影'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(screen);
+      await tester.pumpAndSettle();
+      await manage();
+      expect(find.text('旧服务器'), findsNothing);
+      expect(find.byTooltip('删除此服务器'), findsOneWidget);
+      await tester.tap(find.byTooltip('删除此服务器'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '删除'));
+      await tester.pumpAndSettle();
+      expect(find.text('导入 Emby 片库'), findsOneWidget);
+      expect(
+        jsonDecode(
+          (await const FlutterSecureStorage().read(key: 'emby.accounts.v1'))!,
+        ),
+        isEmpty,
+      );
+    },
+  );
+
+  testWidgets(
+    'deleting from a separate manager updates the retained Emby home',
+    (tester) async {
+      final old = EmbyAccount(
+        Uri.parse('https://old.fixture.test'),
+        'old',
+        '旧服务器',
+        'old-token',
+        'device',
+      );
+      final keep = EmbyAccount(
+        Uri.parse('https://new.fixture.test'),
+        'keep',
+        '新服务器',
+        'keep-token',
+        'device',
+      );
+      FlutterSecureStorage.setMockInitialValues({
+        'emby.accounts.v1': jsonEncode([old.toJson(), keep.toJson()]),
+      });
+      final nav = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(
+          navigatorKey: nav,
+          home: const Scaffold(
+            body: EmbyPage(inHome: true, clientFactory: _FixtureClient.new),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      unawaited(
+        nav.currentState!.push(
+          MaterialPageRoute<void>(
+            builder: (_) => const EmbyPage(clientFactory: _FixtureClient.new),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(PopupMenuButton<bool>).first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除服务器登录'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, '删除'));
+      await tester.pumpAndSettle();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Emby 服务器'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('旧服务器'), findsNothing);
+      expect(find.textContaining('新服务器'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
     'Emby search uses active server, ignores stale matches, reports empty',
     (tester) async {
       FlutterSecureStorage.setMockInitialValues({
@@ -439,6 +578,150 @@ void main() {
     expect(find.text('电影 51'), findsOneWidget);
   });
 
+  testWidgets(
+    'a sparse advanced filter automatically continues until a match',
+    (tester) async {
+      _SparsePagedClient.calls.clear();
+      _SparsePagedClient.fail = false;
+      _setupPagedAccount();
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: EmbyPage(inHome: true, clientFactory: _SparsePagedClient.new),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(_SparsePagedClient.calls, [(null, 0)]);
+      await tester.tap(find.text('分类筛选'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilterChip, '纪录片'));
+      await tester.tap(find.text('应用筛选'));
+      await tester.pumpAndSettle();
+      expect(_SparsePagedClient.calls, [(null, 0), (null, 50), (null, 100)]);
+      expect(find.text('后面的纪录片'), findsOneWidget);
+      expect(find.text('加载更多'), findsNothing);
+      expect(find.text('正在继续查找符合条件的影片'), findsNothing);
+    },
+  );
+
+  testWidgets('movie and series changes request a new server-scoped cursor', (
+    tester,
+  ) async {
+    _SparsePagedClient.calls.clear();
+    _SparsePagedClient.fail = false;
+    _setupPagedAccount();
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: EmbyPage(inHome: true, clientFactory: _SparsePagedClient.new),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(DropdownButton<String>));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('剧集').last);
+    await tester.pumpAndSettle();
+    expect(_SparsePagedClient.calls, [(null, 0), ('Series', 0)]);
+    await tester.scrollUntilVisible(
+      find.text('剧集 51'),
+      500,
+      scrollable: find.byType(Scrollable).first,
+      maxScrolls: 40,
+    );
+    await tester.pumpAndSettle();
+    expect(_SparsePagedClient.calls, [
+      (null, 0),
+      ('Series', 0),
+      ('Series', 50),
+    ]);
+    expect(find.text('剧集 51'), findsOneWidget);
+  });
+
+  testWidgets(
+    'automatic pagination stops on a failed page and retry restarts cursor',
+    (tester) async {
+      _SparsePagedClient.calls.clear();
+      _SparsePagedClient.fail = true;
+      _setupPagedAccount();
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: EmbyPage(inHome: true, clientFactory: _SparsePagedClient.new),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('分类筛选'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilterChip, '纪录片'));
+      await tester.tap(find.text('应用筛选'));
+      await tester.pumpAndSettle();
+      expect(_SparsePagedClient.calls, [(null, 0), (null, 50)]);
+      expect(find.text('重试'), findsOneWidget);
+      await tester.pump(const Duration(seconds: 3));
+      expect(_SparsePagedClient.calls.length, 2);
+      _SparsePagedClient.fail = false;
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+      expect(_SparsePagedClient.calls, [
+        (null, 0),
+        (null, 50),
+        (null, 0),
+        (null, 50),
+        (null, 100),
+      ]);
+      expect(find.text('后面的纪录片'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'automatic filtered paging pauses while the retained film source is hidden',
+    (tester) async {
+      _SparsePagedClient.calls.clear();
+      _SparsePagedClient.fail = false;
+      _SparsePagedClient.gate = Completer<void>();
+      _setupPagedAccount();
+      final visible = ValueNotifier(true);
+      addTearDown(visible.dispose);
+      addTearDown(() => _SparsePagedClient.gate = null);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ValueListenableBuilder<bool>(
+              valueListenable: visible,
+              child: const EmbyPage(
+                inHome: true,
+                clientFactory: _SparsePagedClient.new,
+              ),
+              builder: (_, on, child) => TickerMode(enabled: on, child: child!),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('分类筛选'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilterChip, '纪录片'));
+      await tester.tap(find.text('应用筛选'));
+      for (var i = 0; i < 8 && _SparsePagedClient.calls.length < 2; i++) {
+        await tester.pump(const Duration(milliseconds: 200));
+      }
+      expect(_SparsePagedClient.calls, [(null, 0), (null, 50)]);
+      visible.value = false;
+      await tester.pump();
+      _SparsePagedClient.gate!.complete();
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 2));
+      expect(_SparsePagedClient.calls.length, 2);
+      visible.value = true;
+      await tester.pumpAndSettle();
+      expect(_SparsePagedClient.calls, [(null, 0), (null, 50), (null, 100)]);
+      expect(find.text('后面的纪录片'), findsOneWidget);
+    },
+  );
+
   testWidgets('Emby login requires HTTPS', (tester) async {
     FlutterSecureStorage.setMockInitialValues({});
     await tester.pumpWidget(const MaterialApp(home: EmbyPage()));
@@ -501,6 +784,7 @@ class _RefusedClient extends EmbyClient {
     EmbyAccount account, {
     int start = 0,
     String? searchTerm,
+    String? itemType,
   }) async {
     throw const EmbyError('服务器未授权此操作。', statusCode: 403);
   }
@@ -514,11 +798,72 @@ class _PagedClient extends EmbyClient {
     EmbyAccount account, {
     int start = 0,
     String? searchTerm,
+    String? itemType,
   }) async {
     offsets.add(start);
     return [
       for (var i = start; i < (start == 0 ? 50 : 53); i++)
         EmbyItem({'Id': 'movie-$i', 'Name': '电影 ${i + 1}', 'Type': 'Movie'}),
+    ];
+  }
+}
+
+void _setupPagedAccount() {
+  FlutterSecureStorage.setMockInitialValues({
+    'emby.accounts.v1': jsonEncode([
+      EmbyAccount(
+        Uri.parse('https://fixture.test'),
+        'uid',
+        'fixture',
+        'token',
+        'device',
+      ).toJson(),
+    ]),
+  });
+}
+
+class _SparsePagedClient extends _FixtureClient {
+  _SparsePagedClient(super.server, super.device);
+  static final calls = <(String?, int)>[];
+  static bool fail = false;
+  static Completer<void>? gate;
+  @override
+  Future<List<EmbyItem>> homeCatalog(
+    EmbyAccount account, {
+    int start = 0,
+    String? searchTerm,
+    String? itemType,
+  }) async {
+    calls.add((itemType, start));
+    if (fail && start > 0) throw const EmbyError('测试分页失败');
+    if (start == 50 && gate != null) await gate!.future;
+    if (itemType == 'Series') {
+      return [
+        for (var i = start; i < (start == 0 ? 50 : 53); i++)
+          EmbyItem({
+            'Id': 'series-$i',
+            'Name': '剧集 ${i + 1}',
+            'Type': 'Series',
+          }),
+      ];
+    }
+    if (start == 100)
+      return [
+        EmbyItem({
+          'Id': 'doc',
+          'Name': '后面的纪录片',
+          'Type': 'Movie',
+          'Genres': ['Documentary'],
+        }),
+      ];
+    return [
+      for (var i = start; i < start + 50; i++)
+        EmbyItem({
+          'Id': 'movie-$i',
+          'Name': '普通电影 $i',
+          'Type': 'Movie',
+          'Genres': ['Drama'],
+        }),
     ];
   }
 }

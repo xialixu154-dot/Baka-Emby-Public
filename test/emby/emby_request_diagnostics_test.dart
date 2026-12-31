@@ -316,6 +316,75 @@ void main() {
     },
   );
 
+  test('authorized server type filter has its own paging cursor', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    addTearDown(() => server.close(force: true));
+    final calls = <String>[];
+    server.listen((request) async {
+      final q = request.uri.queryParameters;
+      request.response.headers.contentType = ContentType.json;
+      if (request.uri.path.endsWith('/Views')) {
+        calls.add('views');
+        request.response.write(
+          jsonEncode({
+            'Items': [
+              {'Id': 'allowed'},
+            ],
+          }),
+        );
+      } else {
+        expect(q['ParentId'], 'allowed');
+        expect(q['IncludeItemTypes'], 'Series');
+        expect(q['SearchTerm'], '中文');
+        final start = int.parse(q['StartIndex']!);
+        final limit = int.parse(q['Limit']!);
+        calls.add('series:$start');
+        request.response.write(
+          jsonEncode({
+            'TotalRecordCount': 51,
+            'Items': [
+              for (var i = start; i < 51 && i < start + limit; i++)
+                {'Id': 'item-$i', 'Name': '剧集 $i', 'Type': 'Series'},
+            ],
+          }),
+        );
+      }
+      await request.response.close();
+    });
+    final uri = Uri.parse('http://127.0.0.1:${server.port}');
+    final client = EmbyClient(uri, 'device');
+    addTearDown(client.close);
+    final account = EmbyAccount(uri, 'user', 'name', 'token', 'device');
+    expect(
+      await client.homeCatalog(account, searchTerm: '中文', itemType: 'Series'),
+      hasLength(50),
+    );
+    await expectLater(
+      client.homeCatalog(
+        account,
+        start: 50,
+        searchTerm: '中文',
+        itemType: 'Movie',
+      ),
+      throwsA(isA<EmbyError>()),
+    );
+    expect(
+      await client.homeCatalog(
+        account,
+        start: 50,
+        searchTerm: '中文',
+        itemType: 'Series',
+      ),
+      hasLength(1),
+    );
+    expect(calls, ['views', 'series:0', 'series:50']);
+    await expectLater(
+      client.homeCatalog(account, itemType: 'Episode'),
+      throwsA(isA<EmbyError>()),
+    );
+    expect(calls, hasLength(3));
+  });
+
   test(
     'a denied scoped search stops immediately, without trying second view',
     () async {
