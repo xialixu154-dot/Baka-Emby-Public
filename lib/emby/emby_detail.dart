@@ -502,16 +502,57 @@ class _EmbyEpisodeSheetState extends State<_EmbyEpisodeSheet> {
   final _items = <EmbyItem>[];
   final _checked = <String, EmbyItem>{};
   bool busy = false, more = false;
+  final _scroll = ScrollController();
+  Timer? _pageTimer;
+  bool _checkScheduled = false;
   int _generation = 0, _offset = 0;
   String? error;
   @override
   void initState() {
     super.initState();
+    _scroll.addListener(_schedulePageCheck);
     _load();
+  }
+
+  @override
+  void dispose() {
+    _pageTimer?.cancel();
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  bool get _canPage =>
+      mounted &&
+      more &&
+      !busy &&
+      error == null &&
+      TickerMode.of(context) &&
+      (ModalRoute.of(context)?.isCurrent ?? true);
+  bool get _nearEnd =>
+      _scroll.hasClients &&
+      _scroll.position.hasContentDimensions &&
+      _scroll.position.extentAfter < 350;
+
+  void _schedulePageCheck() {
+    if (_checkScheduled) return;
+    _checkScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _checkScheduled = false;
+      if (!_canPage || !_nearEnd || _pageTimer != null) return;
+      final generation = _generation;
+      _pageTimer = Timer(const Duration(milliseconds: 150), () {
+        _pageTimer = null;
+        if (mounted && generation == _generation && _canPage && _nearEnd) {
+          _load(append: true);
+        }
+      });
+    });
   }
 
   Future<void> _load({bool append = false}) async {
     if (busy && append) return;
+    _pageTimer?.cancel();
+    _pageTimer = null;
     final generation = ++_generation;
     final start = append ? _offset : 0;
     setState(() {
@@ -554,7 +595,12 @@ class _EmbyEpisodeSheetState extends State<_EmbyEpisodeSheet> {
       if (mounted && generation == _generation)
         setState(() {
           error = e.message;
-          if (e.statusCode == 401 || e.statusCode == 403) _checked.clear();
+          if (e.statusCode == 401 || e.statusCode == 403) {
+            _checked.clear();
+            _items.clear();
+            more = false;
+            _offset = 0;
+          }
         });
     } catch (_) {
       if (mounted && generation == _generation)
@@ -565,12 +611,14 @@ class _EmbyEpisodeSheetState extends State<_EmbyEpisodeSheet> {
   }
 
   void _switch(EmbyItem next) {
+    if (_scroll.hasClients) _scroll.jumpTo(0);
     setState(() => _parent = next);
     _load();
   }
 
   @override
   Widget build(BuildContext context) {
+    _schedulePageCheck();
     final resume = !widget.batch && widget.library.ready
         ? widget.library.history.resumeEpisode(_items)
         : null;
@@ -633,19 +681,29 @@ class _EmbyEpisodeSheetState extends State<_EmbyEpisodeSheet> {
             ListTile(
               title: Text(error!),
               trailing: TextButton(
-                onPressed: busy ? null : () => _load(),
+                onPressed: busy
+                    ? null
+                    : () => _load(append: _offset > 0 && more),
                 child: const Text('重试'),
               ),
             ),
           if (busy && _items.isEmpty) const LinearProgressIndicator(),
           Expanded(
             child: ListView.builder(
-              itemCount: _items.length + (more ? 1 : 0),
+              controller: _scroll,
+              itemCount: _items.length + (more && error == null ? 1 : 0),
               itemBuilder: (ctx, i) {
                 if (i == _items.length)
-                  return TextButton(
-                    onPressed: busy ? null : () => _load(append: true),
-                    child: const Text('加载更多'),
+                  return Padding(
+                    padding: const EdgeInsets.all(12),
+                    child: Center(
+                      child: busy
+                          ? const SizedBox.square(
+                              dimension: 20,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Text('自动续页'),
+                    ),
                   );
                 final item = _items[i];
                 if (widget.batch && item.type == 'Episode') {

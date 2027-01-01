@@ -7,6 +7,85 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   test(
+    'short capped HTTP pages with a larger total are not the final page',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      final calls = <String>[];
+      server.listen((request) async {
+        final q = request.uri.queryParameters;
+        request.response.headers.contentType = ContentType.json;
+        if (request.uri.path.endsWith('/Views')) {
+          request.response.write(
+            jsonEncode({
+              'Items': [
+                {'Id': 'allowed'},
+              ],
+            }),
+          );
+        } else {
+          final start = int.parse(q['StartIndex']!);
+          final limit = int.parse(q['Limit']!);
+          final parent = q['ParentId'];
+          calls.add('$parent:$start');
+          final rows = [
+            for (
+              var i = start;
+              i < 105 && i < start + limit && i < start + 17;
+              i++
+            )
+              {
+                'Id': '$parent-$i',
+                'Name': 'fixture $i',
+                'Type': parent == 'allowed' ? 'Movie' : 'Episode',
+              },
+          ];
+          request.response.write(
+            jsonEncode({'TotalRecordCount': 105, 'Items': rows}),
+          );
+        }
+        await request.response.close();
+      });
+      final uri = Uri.parse('http://127.0.0.1:${server.port}');
+      final client = EmbyClient(uri, 'device');
+      addTearDown(client.close);
+      final account = EmbyAccount(uri, 'user', 'name', 'token', 'device');
+      final a = await client.homeCatalog(account);
+      final b = await client.homeCatalog(account, start: 50);
+      final c = await client.homeCatalog(account, start: 100);
+      expect([a.length, b.length, c.length], [50, 50, 5]);
+      expect([...a, ...b, ...c].map((row) => row.id).toSet(), hasLength(105));
+      expect(calls, [
+        'allowed:0',
+        'allowed:17',
+        'allowed:34',
+        'allowed:50',
+        'allowed:67',
+        'allowed:84',
+        'allowed:100',
+      ]);
+      calls.clear();
+      final first = await client.library(account, parent: 'season');
+      final second = await client.library(account, parent: 'season', start: 50);
+      final last = await client.library(account, parent: 'season', start: 100);
+      expect([first.length, second.length, last.length], [50, 50, 5]);
+      expect(
+        [...first, ...second, ...last].map((row) => row.id).toSet(),
+        hasLength(105),
+      );
+      expect(calls, [
+        'season:0',
+        'season:17',
+        'season:34',
+        'season:50',
+        'season:67',
+        'season:84',
+        'season:100',
+      ]);
+    },
+  );
+
+  test(
     'item details use only the explicit authorized identity, account and endpoint',
     () async {
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);

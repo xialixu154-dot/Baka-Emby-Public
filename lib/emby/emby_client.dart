@@ -382,29 +382,77 @@ class EmbyClient {
     String? parent,
     int start = 0,
   }) async {
-    final data = await _json(
-      endpoint(
-        parent == null
-            ? EmbySdkContract.userViews(account.user)
-            : ['Users', account.user, 'Items'],
-        parent == null
-            ? EmbySdkContract.viewsQuery
-            : {
-                'ParentId': parent,
-                'StartIndex': '$start',
-                'Limit': '50',
-                'Recursive': 'false',
-                'EnableUserData': 'true',
-                'Fields': 'ProviderIds',
-              },
-      ),
-      account: account,
-    );
-    return (data['Items'] as List? ?? const [])
-        .whereType<Map>()
-        .map(EmbyItem.new)
-        .where((item) => item.id.isNotEmpty)
-        .toList();
+    if (parent == null) {
+      final data = await _json(
+        endpoint(
+          EmbySdkContract.userViews(account.user),
+          EmbySdkContract.viewsQuery,
+        ),
+        account: account,
+      );
+      return (data['Items'] as List? ?? const [])
+          .whereType<Map>()
+          .map(EmbyItem.new)
+          .where((item) => item.id.isNotEmpty)
+          .toList();
+    }
+    // Some servers cap the response well below the requested Limit. Assemble
+    // one bounded UI page using the actual offsets and explicit server total.
+    final result = <EmbyItem>[];
+    final seen = <String>{};
+    var offset = start;
+    while (result.length < 50) {
+      final limit = 50 - result.length;
+      final data = await _json(
+        endpoint(
+          ['Users', account.user, 'Items'],
+          {
+            'ParentId': parent,
+            'StartIndex': '$offset',
+            'Limit': '$limit',
+            'Recursive': 'false',
+            'EnableUserData': 'true',
+            'Fields': 'ProviderIds',
+          },
+        ),
+        account: account,
+      );
+      final rows = data['Items'];
+      if (rows is! List || rows.length > limit) {
+        throw const EmbyError('服务器返回的片库分页无效，请重试。');
+      }
+      for (final row in rows) {
+        if (row is! Map ||
+            row['Id'] is! String ||
+            (row['Id'] as String).isEmpty ||
+            !seen.add(row['Id'] as String)) {
+          throw const EmbyError('服务器返回重复或无效的分页，请重试。');
+        }
+        result.add(EmbyItem(row));
+      }
+      offset += rows.length;
+      if (_pageExhausted(rows.length, limit, offset, data['TotalRecordCount']))
+        break;
+    }
+    return result;
+  }
+
+  // A known larger total takes precedence over a short (server-capped) page.
+  // An empty page with a larger total is inconsistent, not successful EOF.
+  static bool _pageExhausted(
+    int count,
+    int requested,
+    int offset,
+    Object? total,
+  ) {
+    final known = total is int && total >= 0;
+    if (count == 0) {
+      if (known && offset < total) {
+        throw const EmbyError('服务器分页未返回数据，请重试。');
+      }
+      return true;
+    }
+    return known ? offset >= total : count < requested;
   }
 
   // The home and search surfaces browse only views explicitly returned by
@@ -452,7 +500,7 @@ class EmbyClient {
       var requests = 0;
       while (result.length < 50 && cursor.view < cursor.views.length) {
         if (!identical(_catalog, cursor)) throw const EmbyError('片库已切换。');
-        if (++requests > 64 || cursor.seen.length > 20000) {
+        if (++requests > 64) {
           throw const EmbyError('片库较大，请按片库分类浏览。');
         }
         final limit = 50 - result.length;
@@ -494,7 +542,7 @@ class EmbyClient {
         }
         cursor.offset += rows.length;
         final total = data['TotalRecordCount'];
-        if (rows.length < limit || (total is int && cursor.offset >= total)) {
+        if (_pageExhausted(rows.length, limit, cursor.offset, total)) {
           cursor.view++;
           cursor.offset = 0;
           cursor.viewSeen.clear();

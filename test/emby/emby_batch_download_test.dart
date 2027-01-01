@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 class _BatchClient extends EmbyClient {
   _BatchClient(super.server, super.device);
   static final requests = <String>[];
+  static bool longSeason = false;
   @override
   Future<List<EmbyItem>> homeCatalog(
     EmbyAccount account, {
@@ -48,7 +49,10 @@ class _BatchClient extends EmbyClient {
       ];
     if (parent == 's1' || parent == 's2')
       return [
-        for (final n in [1, 2])
+        for (final n
+            in (longSeason
+                ? List.generate(start == 0 ? 50 : 11, (i) => start + i + 1)
+                : [1, 2]))
           EmbyItem({
             'Id': '$parent-e$n',
             'Type': 'Episode',
@@ -75,6 +79,51 @@ class _BatchDownloads extends DownloadService {
 }
 
 void main() {
+  testWidgets(
+    'episode sheet automatically continues beyond 50 with no manual load control',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({
+        'emby.accounts.v1': jsonEncode([
+          EmbyAccount(
+            Uri.parse('https://fixture.test'),
+            'uid',
+            'name',
+            'token',
+            'device',
+          ).toJson(),
+        ]),
+      });
+      _BatchClient.longSeason = true;
+      _BatchClient.requests.clear();
+      addTearDown(() => _BatchClient.longSeason = false);
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: EmbyPage(inHome: true, clientFactory: _BatchClient.new),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('测试剧集').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('选集'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('第一季'));
+      await tester.pumpAndSettle();
+      expect(_BatchClient.requests, ['series:0', 's1:0']);
+      await tester.scrollUntilVisible(
+        find.text('第 51 集 · 第51集示例'),
+        400,
+        scrollable: find.byType(Scrollable).last,
+        maxScrolls: 40,
+      );
+      await tester.pumpAndSettle();
+      expect(_BatchClient.requests, ['series:0', 's1:0', 's1:50']);
+      expect(find.text('加载更多'), findsNothing);
+    },
+  );
+
   testWidgets(
     'Emby batch selects only loaded authorized episodes and preserves season checks',
     (tester) async {

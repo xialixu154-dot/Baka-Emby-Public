@@ -33,7 +33,7 @@ Future<void> _copyEmbyDiagnostics(BuildContext context) async {
   final entries = EmbyRequestDiagnostics.entries;
   final report = [
     'Baka Emby ${Instances.appVersion}',
-    '只记录阶段、协议、HTTP 状态、耗时和拒绝分类；不含账号、密码、令牌、影片链接或原始响应',
+    '只记录阶段、协议、HTTP 状态、耗时、分页计数和拒绝分类；不含账号、密码、令牌、影片链接或原始响应',
     if (entries.isEmpty) '暂无本次运行的 Emby 请求记录',
     ...entries,
     ..._log,
@@ -677,6 +677,7 @@ class _LibraryState extends State<_Library> {
   @override
   void initState() {
     super.initState();
+    _catalogScroll.addListener(_schedulePagingCheck);
     _storageReady.catchError((Object _) {
       _notice('本机历史读取失败，请重试。');
     });
@@ -686,6 +687,7 @@ class _LibraryState extends State<_Library> {
   @override
   void dispose() {
     _autoPageTimer?.cancel();
+    _catalogScroll.removeListener(_schedulePagingCheck);
     _catalogScroll.dispose();
     _query.dispose();
     _client.close();
@@ -718,6 +720,7 @@ class _LibraryState extends State<_Library> {
     _autoPageTimer?.cancel();
     _autoPageTimer = null;
     final generation = ++_generation;
+    _record('分页开始 offset=${more ? _nextStart : 0} auto=$more');
     setState(() {
       _loading = true;
       _error = null;
@@ -756,6 +759,9 @@ class _LibraryState extends State<_Library> {
               (widget.inHome || widget.searchMode || widget.parent != null) &&
               items.length == 50 &&
               fresh.isNotEmpty;
+          _record(
+            '分页完成 offset=$_nextStart rows=${items.length} total=${_items.length} more=$_more',
+          );
         });
       }
     } on EmbyError catch (e) {
@@ -1393,7 +1399,7 @@ class _LibraryState extends State<_Library> {
             dimension: 20,
             child: CircularProgressIndicator(strokeWidth: 2),
           )
-        : Text(_error == null ? '滑动继续加载' : '加载失败，请重试'),
+        : Text(_error == null ? '自动续页' : '加载失败，请重试'),
   );
 
   bool _onCatalogScroll(ScrollNotification notification) {
