@@ -111,7 +111,9 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('第一季'));
       await tester.pumpAndSettle();
-      expect(_BatchClient.requests, ['series:0', 's1:0']);
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pumpAndSettle();
+      expect(_BatchClient.requests, ['series:0', 's1:0', 's1:50']);
       await tester.scrollUntilVisible(
         find.text('第 51 集 · 第51集示例'),
         400,

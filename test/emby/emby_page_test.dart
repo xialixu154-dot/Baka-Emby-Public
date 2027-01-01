@@ -543,9 +543,7 @@ void main() {
     },
   );
 
-  testWidgets('scrolling the poster wall loads next page exactly once', (
-    tester,
-  ) async {
+  testWidgets('catalog loads all pages without scrolling', (tester) async {
     FlutterSecureStorage.setMockInitialValues({
       'emby.accounts.v1': jsonEncode([
         EmbyAccount(
@@ -566,7 +564,13 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(_PagedClient.offsets, [0]);
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 250));
+    await tester.pumpAndSettle();
+    expect(_PagedClient.offsets, [0, 50]);
+    expect(find.text('53 已加载'), findsOneWidget);
+    // Scrolling only reveals results, it must not cause another request.
     await tester.scrollUntilVisible(
       find.text('电影 51'),
       400,
@@ -578,8 +582,41 @@ void main() {
     expect(find.text('电影 51'), findsOneWidget);
   });
 
+  testWidgets('search results auto-load every page without touching results', (
+    tester,
+  ) async {
+    _setupPagedAccount();
+    _PagedClient.offsets.clear();
+    final key = GlobalKey<EmbyPageState>();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: EmbyPage(
+            key: key,
+            inHome: true,
+            clientFactory: _PagedClient.new,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await _advancePages(tester);
+    expect(_PagedClient.offsets, [0, 50]);
+    _PagedClient.offsets.clear();
+    unawaited(key.currentState!.openSearch());
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '测试');
+    await tester.tap(find.byTooltip('搜索'));
+    await tester.pumpAndSettle();
+    await _advancePages(tester);
+    expect(_PagedClient.offsets, [0, 50]);
+    expect(find.text('53 已加载'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 5));
+    expect(_PagedClient.offsets, [0, 50]);
+  });
+
   testWidgets(
-    'a sparse advanced filter automatically continues until a match',
+    'entire catalog loads at rest and advanced filter finds later items',
     (tester) async {
       _SparsePagedClient.calls.clear();
       _SparsePagedClient.fail = false;
@@ -592,7 +629,8 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(_SparsePagedClient.calls, [(null, 0)]);
+      await _advancePages(tester);
+      expect(_SparsePagedClient.calls, [(null, 0), (null, 50), (null, 100)]);
       await tester.tap(find.text('分类筛选'));
       await tester.pumpAndSettle();
       await tester.tap(find.widgetWithText(FilterChip, '纪录片'));
@@ -619,11 +657,20 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await _advancePages(tester);
     await tester.tap(find.byType(DropdownButton<String>));
     await tester.pumpAndSettle();
     await tester.tap(find.text('剧集').last);
     await tester.pumpAndSettle();
-    expect(_SparsePagedClient.calls, [(null, 0), ('Series', 0)]);
+    await _advancePages(tester);
+    expect(_SparsePagedClient.calls, [
+      (null, 0),
+      (null, 50),
+      (null, 100),
+      ('Series', 0),
+      ('Series', 50),
+    ]);
+    expect(find.text('53/53 已加载'), findsOneWidget);
     await tester.scrollUntilVisible(
       find.text('剧集 51'),
       500,
@@ -633,6 +680,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(_SparsePagedClient.calls, [
       (null, 0),
+      (null, 50),
+      (null, 100),
       ('Series', 0),
       ('Series', 50),
     ]);
@@ -653,11 +702,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('分类筛选'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(FilterChip, '纪录片'));
-      await tester.tap(find.text('应用筛选'));
-      await tester.pumpAndSettle();
+      await _advancePages(tester);
       expect(_SparsePagedClient.calls, [(null, 0), (null, 50)]);
       expect(find.text('重试'), findsOneWidget);
       await tester.pump(const Duration(seconds: 3));
@@ -665,6 +710,7 @@ void main() {
       _SparsePagedClient.fail = false;
       await tester.tap(find.text('重试'));
       await tester.pumpAndSettle();
+      await _advancePages(tester);
       expect(_SparsePagedClient.calls, [
         (null, 0),
         (null, 50),
@@ -672,12 +718,12 @@ void main() {
         (null, 50),
         (null, 100),
       ]);
-      expect(find.text('后面的纪录片'), findsOneWidget);
+      expect(find.text('101 已加载'), findsOneWidget);
     },
   );
 
   testWidgets(
-    'automatic filtered paging pauses while the retained film source is hidden',
+    'automatic paging pauses while the retained film source is hidden',
     (tester) async {
       _SparsePagedClient.calls.clear();
       _SparsePagedClient.fail = false;
@@ -700,12 +746,8 @@ void main() {
           ),
         ),
       );
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('分类筛选'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.widgetWithText(FilterChip, '纪录片'));
-      await tester.tap(find.text('应用筛选'));
-      for (var i = 0; i < 8 && _SparsePagedClient.calls.length < 2; i++) {
+      await tester.pump();
+      for (var i = 0; i < 12 && _SparsePagedClient.calls.length < 2; i++) {
         await tester.pump(const Duration(milliseconds: 200));
       }
       expect(_SparsePagedClient.calls, [(null, 0), (null, 50)]);
@@ -716,9 +758,10 @@ void main() {
       await tester.pump(const Duration(seconds: 2));
       expect(_SparsePagedClient.calls.length, 2);
       visible.value = true;
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await _advancePages(tester);
       expect(_SparsePagedClient.calls, [(null, 0), (null, 50), (null, 100)]);
-      expect(find.text('后面的纪录片'), findsOneWidget);
+      expect(find.text('101 已加载'), findsOneWidget);
     },
   );
 
@@ -806,6 +849,13 @@ class _PagedClient extends EmbyClient {
         EmbyItem({'Id': 'movie-$i', 'Name': '电影 ${i + 1}', 'Type': 'Movie'}),
     ];
   }
+}
+
+Future<void> _advancePages(WidgetTester tester) async {
+  for (var i = 0; i < 8; i++) {
+    await tester.pump(const Duration(milliseconds: 250));
+  }
+  await tester.pumpAndSettle();
 }
 
 void _setupPagedAccount() {

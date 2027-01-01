@@ -568,6 +568,7 @@ class _LibraryState extends State<_Library> {
     if (mounted) setState(() => ready = true);
   });
   final _items = <EmbyItem>[];
+  final _itemIds = <String>{};
   bool _loading = false,
       _more = false,
       _opening = false,
@@ -668,6 +669,7 @@ class _LibraryState extends State<_Library> {
       _kind = next;
       if (clearFacets) _facets = const MediaFacetFilter();
       _items.clear();
+      _itemIds.clear();
       _nextStart = 0;
       _more = false;
     });
@@ -677,7 +679,6 @@ class _LibraryState extends State<_Library> {
   @override
   void initState() {
     super.initState();
-    _catalogScroll.addListener(_schedulePagingCheck);
     _storageReady.catchError((Object _) {
       _notice('本机历史读取失败，请重试。');
     });
@@ -687,7 +688,6 @@ class _LibraryState extends State<_Library> {
   @override
   void dispose() {
     _autoPageTimer?.cancel();
-    _catalogScroll.removeListener(_schedulePagingCheck);
     _catalogScroll.dispose();
     _query.dispose();
     _client.close();
@@ -704,6 +704,7 @@ class _LibraryState extends State<_Library> {
     FocusScope.of(context).unfocus();
     setState(() {
       _items.clear();
+      _itemIds.clear();
       _more = false;
       _nextStart = 0;
       _searchTerm = term;
@@ -742,9 +743,11 @@ class _LibraryState extends State<_Library> {
             );
       if (mounted && generation == _generation) {
         setState(() {
-          if (!more) _items.clear();
-          final seen = _items.map((item) => item.id).toSet();
-          final fresh = items.where((item) => seen.add(item.id)).toList();
+          if (!more) {
+            _items.clear();
+            _itemIds.clear();
+          }
+          final fresh = items.where((item) => _itemIds.add(item.id)).toList();
           _items.addAll(
             fresh.map(
               (item) => EmbyHistory.withSeriesParent(item, widget.parent),
@@ -772,6 +775,7 @@ class _LibraryState extends State<_Library> {
           _errorStatus = e.statusCode;
           if (e.statusCode == 401 || e.statusCode == 403) {
             _items.clear();
+            _itemIds.clear();
             _more = false;
             _nextStart = 0;
             _client.clearPosters();
@@ -1365,13 +1369,6 @@ class _LibraryState extends State<_Library> {
       TickerMode.of(context) &&
       (ModalRoute.of(context)?.isCurrent ?? true);
 
-  // A sparse filtered grid may never produce a scroll notification.
-  bool get _nearEnd {
-    if (!_catalogScroll.hasClients) return _visibleItems.isEmpty;
-    final position = _catalogScroll.position;
-    return position.hasContentDimensions && position.extentAfter < 400;
-  }
-
   void _schedulePagingCheck() {
     if (_pagingCheckScheduled) return;
     _pagingCheckScheduled = true;
@@ -1382,12 +1379,13 @@ class _LibraryState extends State<_Library> {
   }
 
   void _considerAutoPage() {
-    if (!_canAutoPage || !_nearEnd || _autoPageTimer != null) return;
+    if (!_canAutoPage || _autoPageTimer != null) return;
     final generation = _generation;
-    // Pace sparse-filter requests; never have multiple automatic pages in flight.
+    // Continue serially even when the user never touches the screen.
+    // Pace requests to avoid flooding the server; keep the first page usable.
     _autoPageTimer = Timer(const Duration(milliseconds: 200), () {
       _autoPageTimer = null;
-      if (mounted && generation == _generation && _canAutoPage && _nearEnd) {
+      if (mounted && generation == _generation && _canAutoPage) {
         _load(more: true);
       }
     });
@@ -1399,18 +1397,8 @@ class _LibraryState extends State<_Library> {
             dimension: 20,
             child: CircularProgressIndicator(strokeWidth: 2),
           )
-        : Text(_error == null ? '自动续页' : '加载失败，请重试'),
+        : Text(_error == null ? '正在自动加载' : '加载失败，请重试'),
   );
-
-  bool _onCatalogScroll(ScrollNotification notification) {
-    if (notification.depth == 0 &&
-        notification.metrics.axis == Axis.vertical &&
-        notification is ScrollUpdateNotification &&
-        notification.metrics.extentAfter < 400) {
-      _schedulePagingCheck();
-    }
-    return false;
-  }
 
   Widget _continueWatching() {
     final entries = <Map>[];
@@ -1493,6 +1481,11 @@ class _LibraryState extends State<_Library> {
           _continueWatching(),
         if (_opening || (_loading && _items.isNotEmpty))
           const LinearProgressIndicator(),
+        if (_more && _error == null)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+            child: Text('正在自动加载 · 已载入 ${_items.length} 项'),
+          ),
         if (_error case final error?)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
@@ -1532,8 +1525,7 @@ class _LibraryState extends State<_Library> {
             ),
           ),
         Expanded(
-          child: NotificationListener<ScrollNotification>(
-            onNotification: _onCatalogScroll,
+          child: SizedBox.expand(
             child: _items.isEmpty
                 ? Center(
                     child: _loading

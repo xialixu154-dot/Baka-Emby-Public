@@ -510,7 +510,6 @@ class _EmbyEpisodeSheetState extends State<_EmbyEpisodeSheet> {
   @override
   void initState() {
     super.initState();
-    _scroll.addListener(_schedulePageCheck);
     _load();
   }
 
@@ -528,21 +527,16 @@ class _EmbyEpisodeSheetState extends State<_EmbyEpisodeSheet> {
       error == null &&
       TickerMode.of(context) &&
       (ModalRoute.of(context)?.isCurrent ?? true);
-  bool get _nearEnd =>
-      _scroll.hasClients &&
-      _scroll.position.hasContentDimensions &&
-      _scroll.position.extentAfter < 350;
-
   void _schedulePageCheck() {
     if (_checkScheduled) return;
     _checkScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _checkScheduled = false;
-      if (!_canPage || !_nearEnd || _pageTimer != null) return;
+      if (!_canPage || _pageTimer != null) return;
       final generation = _generation;
       _pageTimer = Timer(const Duration(milliseconds: 150), () {
         _pageTimer = null;
-        if (mounted && generation == _generation && _canPage && _nearEnd) {
+        if (mounted && generation == _generation && _canPage) {
           _load(append: true);
         }
       });
@@ -688,6 +682,7 @@ class _EmbyEpisodeSheetState extends State<_EmbyEpisodeSheet> {
               ),
             ),
           if (busy && _items.isEmpty) const LinearProgressIndicator(),
+          if (more && error == null) Text('正在自动加载 · 已载入 ${_items.length} 项'),
           Expanded(
             child: ListView.builder(
               controller: _scroll,
@@ -702,7 +697,7 @@ class _EmbyEpisodeSheetState extends State<_EmbyEpisodeSheet> {
                               dimension: 20,
                               child: CircularProgressIndicator(strokeWidth: 2),
                             )
-                          : const Text('自动续页'),
+                          : const Text('正在自动加载'),
                     ),
                   );
                 final item = _items[i];
