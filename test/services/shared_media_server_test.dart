@@ -718,6 +718,57 @@ void main() {
       throwsA(isA<guest.SharedLibraryException>()),
     );
   });
+  test('same shared lease supports rapid seek cancellation and new exact ranges', () async {
+    const size = 7 * 1024 * 1024 * 1024;
+    final file = File(p.join(root.path, 'seek-cancel.mkv'));
+    final writer = await file.open(mode: FileMode.write);
+    await writer.truncate(size);
+    final offsets = List.generate(12, (i) => (i + 1) * 512 * 1024 * 1024);
+    for (var i = 0; i < offsets.length; i++) {
+      await writer.setPosition(offsets[i]);
+      await writer.writeFrom([i + 1, 42, 91, 17]);
+    }
+    await writer.close();
+    final server = await start(root, [item(file, size: size)]);
+    addTearDown(server.stop);
+    final client = guest.SharedLibraryClient(
+      guest.SharedLibraryPairing.fromJson(
+        server.pairing.toJson(),
+        allowLoopbackForTesting: true,
+      ),
+    );
+    addTearDown(client.close);
+    final lease = await client.open((await client.list()).single);
+    addTearDown(lease.close);
+    for (var i = 0; i < offsets.length; i++) {
+      final player = HttpClient()..findProxy = (_) => 'DIRECT';
+      try {
+        final req = await player.getUrl(Uri.parse(lease.url));
+        req.headers.set(HttpHeaders.rangeHeader, 'bytes=${offsets[i]}-');
+        final res = await req.close().timeout(const Duration(seconds: 8));
+        expect(res.statusCode, 206, reason: 'seek #${i + 1}');
+        final first = await res
+            .expand((chunk) => chunk)
+            .take(4)
+            .toList()
+            .timeout(const Duration(seconds: 8));
+        expect(first, [i + 1, 42, 91, 17]);
+      } finally {
+        player.close(force: true);
+      }
+    }
+    final player = HttpClient()..findProxy = (_) => 'DIRECT';
+    addTearDown(() => player.close(force: true));
+    final req = await player.getUrl(Uri.parse(lease.url));
+    req.headers.set(
+      HttpHeaders.rangeHeader,
+      'bytes=${offsets.first}-${offsets.first + 3}',
+    );
+    final res = await req.close().timeout(const Duration(seconds: 8));
+    expect(res.statusCode, 206);
+    expect(await read(res), [1, 42, 91, 17]);
+  }, timeout: const Timeout(Duration(seconds: 90)));
+
   test('A/B/A and reconnect preserve original bytes at sparse 72GiB offsets', () async{
     const size=72*1024*1024*1024;
     Future<File> make(String name,List<int> tail)async{

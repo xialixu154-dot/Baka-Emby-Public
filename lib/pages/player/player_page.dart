@@ -565,6 +565,9 @@ class _PlayerPageState extends State<PlayerPage> {
           : null,
       showPlaybackError: local || _session.failure != null,
       onAiRepair: local ? null : _openAiRepair,
+      onRetryPlayback: _content.isSharedSource
+          ? () => unawaited(_session.retrySharedPlayback())
+          : null,
       headerControl: Padding(
         padding: EdgeInsets.only(right: local ? 16 : 8),
         child: Row(

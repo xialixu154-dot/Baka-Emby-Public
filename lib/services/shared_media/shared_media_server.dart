@@ -787,14 +787,22 @@ class SharedMediaServer {
       response.contentLength = last - first + 1;
       response.bufferOutput = false;
       var remaining = last - first + 1;
-      while (remaining > 0 && !_closed && entry.item.isStillAuthorized()) {
-        final bytes = await reader.read(min(remaining, streamChunkSize));
-        if (_closed || bytes.isEmpty) break;
-        response.add(bytes);
-        remaining -= bytes.length;
-        // Await sink backpressure for every chunk; no unbounded send queue.
-        await response.flush();
+      // A new seek abandons the previous GET. A loop of add/flush calls can
+      // keep reading to EOF after Dart silently closes a disconnected sink,
+      // exhausting authenticated request slots. One backpressured stream
+      // shares cancellation with the socket, so the descriptor is released.
+      Stream<List<int>> chunks() async* {
+        while (remaining > 0 && !_closed && entry.item.isStillAuthorized()) {
+          final bytes = await reader.read(min(remaining, streamChunkSize));
+          if (_closed || !entry.item.isStillAuthorized() || bytes.isEmpty) {
+            break;
+          }
+          remaining -= bytes.length;
+          yield bytes;
+        }
       }
+
+      await response.addStream(chunks());
       if (remaining != 0) {
         response.persistentConnection = false;
       }

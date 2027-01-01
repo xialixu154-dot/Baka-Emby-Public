@@ -300,6 +300,102 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
+    test(
+      'shared playback EOF immediately after mid-episode seek must not advance',
+      () async {
+        final controller = _DelayedOpenController()..finishFirst.complete();
+        final party = WatchPartyService(session: historyRepository.session);
+        addTearDown(party.dispose);
+        final session = PlaybackSession(
+          content: PlaybackContent(
+            sources: sourceRepository,
+            collections: collections,
+            history: historyRepository,
+            request: PlaybackRequest(
+              source: '_shared',
+              episodes: const [
+                PlaybackEpisode(
+                  title: '第1集',
+                  lines: ['http://127.0.0.1:1234/capA/media'],
+                ),
+                PlaybackEpisode(
+                  title: '第2集',
+                  lines: ['http://127.0.0.1:1234/capB/media'],
+                ),
+              ],
+            ),
+          ),
+          controller: controller,
+          party: party,
+          onNotice: (message, {isError = false}) {},
+        );
+        addTearDown(session.dispose);
+        await session.reopen();
+        controller.core.value = initialPlaybackCore.copyWith(
+          loading: false,
+          playing: true,
+        );
+        controller.timeline.value = const (
+          position: Duration(minutes: 1),
+          duration: Duration(minutes: 42),
+          buffered: Duration.zero,
+        );
+        await controller.seek(const Duration(minutes: 15));
+        // Native MPV sometimes emits eof-reached after a failed range seek.
+        // Drive the same session callback as the engine, without a device.
+        controller.onCompleted?.call();
+        expect(session.content.currPlayIndex, 0);
+        expect(controller.opened, hasLength(1));
+        expect(controller.core.value.failed, isTrue);
+        await session.retrySharedPlayback();
+        expect(session.content.currPlayIndex, 0);
+        expect(controller.opened, hasLength(2));
+        expect(controller.opened.last.url, controller.opened.first.url);
+        expect(controller.opened.last.start, const Duration(minutes: 15));
+        // A normal end should still auto-advance, on the current source.
+        controller.core.value = initialPlaybackCore.copyWith(
+          loading: false,
+          playing: true,
+        );
+        controller.timeline.value = const (
+          position: Duration(minutes: 42),
+          duration: Duration(minutes: 42),
+          buffered: Duration.zero,
+        );
+        controller.onCompleted?.call();
+        expect(session.content.currPlayIndex, 1);
+        await pumpEventQueue();
+        expect(controller.opened, hasLength(3));
+      },
+    );
+
+    test(
+      'shared EOF without known duration or after seek away from end is rejected',
+      () async {
+        final controller = PlaybackController();
+        addTearDown(controller.dispose);
+        controller.core.value = initialPlaybackCore.copyWith(loading: false);
+        controller.timeline.value = emptyPlaybackTimeline;
+        expect(controller.confirmSharedCompletion(), isFalse);
+        expect(controller.core.value.failed, isTrue);
+        controller.core.value = initialPlaybackCore.copyWith(loading: false);
+        controller.timeline.value = const (
+          position: Duration(minutes: 20),
+          duration: Duration(minutes: 20),
+          buffered: Duration.zero,
+        );
+        await controller.seek(const Duration(minutes: 2));
+        // A queued native position event from before the seek must not make
+        // the new seek look like genuine completion.
+        controller.timeline.value = controller.timeline.value.copyWith(
+          position: const Duration(minutes: 20),
+        );
+        expect(controller.confirmSharedCompletion(), isFalse);
+        expect(controller.sharedRetryPosition, const Duration(minutes: 2));
+        expect(controller.timeline.value.position, const Duration(minutes: 2));
+      },
+    );
+
     test('追番先回显，旧读取不覆盖新状态，取消失败恢复已保存的记录', () async {
       final repo = _PendingCollections();
       final content = PlaybackContent(

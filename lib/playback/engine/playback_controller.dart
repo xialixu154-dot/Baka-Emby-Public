@@ -174,6 +174,46 @@ class PlaybackController {
   int _cacheLimit = 0;
   int _seekRevision = 0;
   int get seekRevision => _seekRevision;
+  // A native EOF can be raised by a failed remote range read during a seek.
+  // Keep the intended target briefly until native position settles.
+  Duration? _recentSeekTarget;
+  Stopwatch? _recentSeekClock;
+
+  Duration? get _unsettledSeekTarget {
+    final clock = _recentSeekClock;
+    return clock != null && clock.elapsed < const Duration(seconds: 5)
+        ? _recentSeekTarget
+        : null;
+  }
+
+  Duration get sharedRetryPosition =>
+      _unsettledSeekTarget ?? timeline.value.position;
+
+  /// A shared stream ending mid-file is a failed read, not an episode end.
+  /// Only the native position, not the optimistic progress bar, can confirm
+  /// that it actually reached the known end.
+  bool confirmSharedCompletion() {
+    if (_disposed || _rebuilding || core.value.loading || core.value.failed) {
+      return false;
+    }
+    const tolerance = Duration(seconds: 3);
+    final duration = _player?.state.duration ?? timeline.value.duration;
+    final position = _nativePosition;
+    final target = _unsettledSeekTarget;
+    if (duration > Duration.zero &&
+        position + tolerance >= duration &&
+        (target == null || target + tolerance >= duration)) {
+      return true;
+    }
+    final retryPosition = sharedRetryPosition;
+    if (retryPosition > Duration.zero) {
+      _syncPosition(retryPosition, reposition: true);
+    }
+    Log.w('Playback', '共享媒体提前结束，保留当前集');
+    _setPlaybackFailed('共享影片读取提前结束，请重试当前影片');
+    return false;
+  }
+
   bool _desiredPlaying = false;
   bool get intendedPlaying => _desiredPlaying;
   bool _resumeForeground = false;
@@ -691,6 +731,12 @@ class PlaybackController {
 
   void _onPosition(Duration position) {
     if (core.value.failed && !_rebuilding) return;
+    final target = _unsettledSeekTarget;
+    if (target != null &&
+        (position - target).abs() <= const Duration(seconds: 1)) {
+      _recentSeekTarget = null;
+      _recentSeekClock = null;
+    }
     final current = timeline.value;
     final elapsed = position.inMilliseconds - current.position.inMilliseconds;
     // Only the moving progress bar and danmaku clock need sampling.
@@ -851,6 +897,8 @@ class PlaybackController {
     // Capture this before awaiting the native seek: editing can end meanwhile.
     final previewingSelection = skips.selection.value != null;
     final position = target.clamp(Duration.zero, timeline.value.duration);
+    _recentSeekTarget = position;
+    _recentSeekClock = Stopwatch()..start();
     if (!fromSkip) {
       skips._onSeek(position);
     }
@@ -869,7 +917,9 @@ class PlaybackController {
         manual: !remote && !fromSkip && !previewingSelection,
       );
     }
-    if (_disposed || generation != _mediaGeneration) return;
+    if (_disposed || generation != _mediaGeneration || core.value.failed) {
+      return;
+    }
     if (resumeAfterSeek && !previewingSelection) {
       await play(remote: remote);
     }
@@ -1864,6 +1914,8 @@ class PlaybackController {
   }
 
   void _resetPlaybackState({bool loading = true}) {
+    _recentSeekTarget = null;
+    _recentSeekClock = null;
     animeJaNai?.beginMedia();
     skips.setContext(null);
     _stopReversePlayback();

@@ -43,6 +43,12 @@ class PlaybackSession extends ChangeNotifier {
     VideoSourceSearchController? searchController,
   }) : _sourceSearch = searchController {
     controller.onCompleted = () {
+      if (content.isSharedSource &&
+          (_progress == null ||
+              _disposed ||
+              !controller.confirmSharedCompletion())) {
+        return;
+      }
       _emby?.complete();
       if (_progress != null) playNext();
     };
@@ -840,6 +846,16 @@ class PlaybackSession extends ChangeNotifier {
     _failedRoutes = {};
     _recovery = null;
     _refresh();
+  }
+
+  /// A read error never changes the shared episode. Retry the same
+  /// authorized lease at the requested seek target or last known position.
+  Future<void> retrySharedPlayback() async {
+    if (_disposed || !content.isSharedSource || !controller.core.value.failed) {
+      return;
+    }
+    final position = controller.sharedRetryPosition;
+    await _replaceMedia(() {}, startAt: position);
   }
 
   Future<void> reopen() async {

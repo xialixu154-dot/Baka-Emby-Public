@@ -228,12 +228,14 @@ class PlayerErrorIndicator extends StatelessWidget {
     required this.controller,
     this.onSearch,
     this.onAiRepair,
+    this.onRetry,
     super.key,
   });
 
   final PlaybackController controller;
   final VoidCallback? onSearch;
   final VoidCallback? onAiRepair;
+  final VoidCallback? onRetry;
 
   @override
   Widget build(BuildContext context) =>
@@ -251,7 +253,9 @@ class PlayerErrorIndicator extends StatelessWidget {
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 Text(
-                  onAiRepair == null
+                  onRetry != null
+                      ? '共享影片读取中断，请重试当前影片'
+                      : onAiRepair == null
                       ? '播放失败，请换源或到 BAKA 报错'
                       : '播放失败，请换源或使用 AI 修复',
                   style: const TextStyle(color: Colors.white),
@@ -262,6 +266,13 @@ class PlayerErrorIndicator extends StatelessWidget {
                   runSpacing: 10,
                   alignment: WrapAlignment.center,
                   children: [
+                    if (onRetry != null)
+                      OutlinedButton.icon(
+                        style: style,
+                        onPressed: onRetry,
+                        icon: const Icon(Icons.refresh_rounded, size: 18),
+                        label: const Text('重试当前影片'),
+                      ),
                     if (onSearch != null &&
                         controller.mediaInfo.value.title.isNotEmpty)
                       OutlinedButton.icon(

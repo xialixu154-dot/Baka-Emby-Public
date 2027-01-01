@@ -115,6 +115,36 @@ void main() {
       Instances.isTV = false;
     });
 
+    testWidgets('共享播放异常时提示重试当前影片，而不是换源', (tester) async {
+      final controller = PlaybackController();
+      addTearDown(controller.dispose);
+      controller.core.value = initialPlaybackCore.copyWith(loading: false);
+      controller.timeline.value = const (
+        position: Duration(minutes: 2),
+        duration: Duration(minutes: 20),
+        buffered: Duration.zero,
+      );
+      var retries = 0;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: BakaPlayer(
+              controller: controller,
+              onRetryPlayback: () => retries++,
+            ),
+          ),
+        ),
+      );
+      expect(find.text('重试当前影片'), findsNothing);
+      expect(controller.confirmSharedCompletion(), isFalse);
+      await tester.pump();
+      expect(find.text('共享影片读取中断，请重试当前影片'), findsOneWidget);
+      await tester.tap(find.text('重试当前影片'));
+      expect(retries, 1);
+      expect(find.text('搜索番剧源'), findsNothing);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+
     testWidgets('进出全屏后，选集使用当前播放器的显示模式', (tester) async {
       const window = MethodChannel('fullscreen_window');
       final messenger = tester.binding.defaultBinaryMessenger;

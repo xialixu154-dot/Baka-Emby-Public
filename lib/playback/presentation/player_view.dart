@@ -54,6 +54,7 @@ class BakaPlayer extends StatefulWidget {
     this.showPlaybackError = true,
     this.showPrompts = true,
     this.onAiRepair,
+    this.onRetryPlayback,
     super.key,
   });
 
@@ -70,6 +71,7 @@ class BakaPlayer extends StatefulWidget {
   final bool showPlaybackError;
   final bool showPrompts;
   final VoidCallback? onAiRepair;
+  final VoidCallback? onRetryPlayback;
 
   @override
   State<BakaPlayer> createState() => _BakaPlayerState();
@@ -152,6 +154,7 @@ class _BakaPlayerState extends State<BakaPlayer> with WidgetsBindingObserver {
               showPlaybackError: widget.showPlaybackError,
               showPrompts: widget.showPrompts,
               onAiRepair: widget.onAiRepair,
+              onRetryPlayback: widget.onRetryPlayback,
             ),
           ),
         ),
@@ -357,6 +360,7 @@ class _BakaPlayerState extends State<BakaPlayer> with WidgetsBindingObserver {
                 controller: widget.controller,
                 onSearch: widget.canSearchSource ? _navigateToSearch : null,
                 onAiRepair: widget.onAiRepair,
+                onRetry: widget.onRetryPlayback,
               ),
             ValueSelector<PlayerOverlayState, bool>(
               valueListenable: widget.controller.overlay,
